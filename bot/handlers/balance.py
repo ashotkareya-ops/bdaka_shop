@@ -1,5 +1,6 @@
 import logging
 import math
+import re
 
 from aiogram import Router, F
 from aiogram.filters import Command
@@ -15,6 +16,7 @@ from services.balance_service import add_balance
 from bot.keyboards.payments import (
     topup_amount_keyboard, topup_method_keyboard,
     topup_crypto_amount_keyboard, topup_invoice_keyboard,
+    sbp_amount_keyboard, sbp_confirm_keyboard,
 )
 from config.settings import settings
 from bot.keyboards.profile import profile_keyboard
@@ -24,8 +26,9 @@ router = Router()
 log = logging.getLogger(__name__)
 
 _PENDING_TOPUP: set[int] = set()
+_PENDING_SBP: set[int] = set()
 MIN_TOPUP_AMOUNT = 10
-MAX_TOPUP_AMOUNT = 100000
+MAX_TOPUP_AMOUNT = 10000
 RUB_PER_STAR = 0.95
 
 
@@ -92,25 +95,114 @@ async def _show_topup_methods(target):
 @router.message(Command("balance"))
 async def balance_help(message: Message):
     _PENDING_TOPUP.discard(message.from_user.id)
+    _PENDING_SBP.discard(message.from_user.id)
     await _show_topup_methods(message)
 
 
 @router.callback_query(F.data == "balance:topup")
 async def show_topup_methods(callback: CallbackQuery):
     _PENDING_TOPUP.discard(callback.from_user.id)
+    _PENDING_SBP.discard(callback.from_user.id)
     await _show_topup_methods(callback.message)
     await callback.answer()
 
 
 @router.callback_query(F.data == "balance:method:stars")
 async def choose_stars_method(callback: CallbackQuery):
+    _PENDING_SBP.discard(callback.from_user.id)
+    _PENDING_TOPUP.add(callback.from_user.id)
     await send_section(
         callback.message,
         "wallet.png",
         "⭐ <b>TELEGRAM STARS</b>\n\n"
         f"Курс: 1 Star = {RUB_PER_STAR:.2f} ₽.\n"
-        "Выберите сумму пополнения или введите свою.",
+        "Выберите сумму кнопкой ниже или просто напишите нужную сумму в чат (например, <code>750</code>).\n\n"
+        f"Минимальная сумма — <b>{MIN_TOPUP_AMOUNT} ₽</b>.",
         reply_markup=topup_amount_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "balance:method:sbp")
+async def choose_sbp_method(callback: CallbackQuery):
+    _PENDING_TOPUP.discard(callback.from_user.id)
+    _PENDING_SBP.add(callback.from_user.id)
+    await send_section(
+        callback.message,
+        "wallet.png",
+        "🏦 <b>ПОПОЛНЕНИЕ ЧЕРЕЗ СБП</b>\n\n"
+        "Выберите сумму кнопкой ниже или напишите её прямо в чат, например <code>750</code>.\n"
+        f"Минимум — <b>{MIN_TOPUP_AMOUNT} ₽</b>, максимум за одну операцию — <b>{MAX_TOPUP_AMOUNT:,} ₽</b>.\n\n".replace(",", " ")
+        + "После ввода проверим сумму и покажем подтверждение с кнопкой оплаты.",
+        reply_markup=sbp_amount_keyboard(),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("balance:sbp:amount:"))
+async def choose_sbp_amount(callback: CallbackQuery):
+    _PENDING_SBP.discard(callback.from_user.id)
+    try:
+        amount = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректная сумма", show_alert=True)
+        return
+    if not MIN_TOPUP_AMOUNT <= amount <= MAX_TOPUP_AMOUNT:
+        await callback.answer("Максимум за одну операцию — 10 000 ₽", show_alert=True)
+        return
+    await send_section(
+        callback.message,
+        "wallet.png",
+        "🧾 <b>ПОДТВЕРЖДЕНИЕ ПОПОЛНЕНИЯ</b>\n\n"
+        f"Способ оплаты: <b>СБП</b>\nСумма: <b>{amount:,} ₽</b>\n\n".replace(",", " ")
+        + "Нажмите кнопку ниже, чтобы перейти к оплате.",
+        reply_markup=sbp_confirm_keyboard(amount),
+    )
+    await callback.answer()
+
+
+@router.callback_query(F.data == "balance:sbp:enter_amount")
+async def request_sbp_amount(callback: CallbackQuery):
+    _PENDING_TOPUP.discard(callback.from_user.id)
+    _PENDING_SBP.add(callback.from_user.id)
+    await callback.message.answer(
+        f"✍️ <b>Введите сумму пополнения через СБП</b>\n\n"
+        f"Отправьте сумму одним сообщением — от {MIN_TOPUP_AMOUNT} до {MAX_TOPUP_AMOUNT} ₽.\n"
+        "Например: <code>750</code>. Можно написать и <code>750 ₽</code>.",
+        reply_markup=_cancel_sbp_input_keyboard(),
+    )
+    await callback.answer()
+
+
+def _cancel_sbp_input_keyboard():
+    from aiogram.utils.keyboard import InlineKeyboardBuilder
+    kb = InlineKeyboardBuilder()
+    kb.button(text="✖️ Отмена", callback_data="balance:sbp:cancel_amount")
+    return kb.as_markup()
+
+
+@router.callback_query(F.data == "balance:sbp:cancel_amount")
+async def cancel_sbp_amount(callback: CallbackQuery):
+    _PENDING_SBP.discard(callback.from_user.id)
+    await callback.message.edit_reply_markup(reply_markup=None)
+    await callback.message.answer("Ввод суммы отменён.", reply_markup=sbp_amount_keyboard())
+    await callback.answer("Отменено")
+
+
+@router.callback_query(F.data.startswith("balance:sbp:pay:"))
+async def sbp_payment_placeholder(callback: CallbackQuery):
+    try:
+        amount = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректная сумма", show_alert=True)
+        return
+    if not MIN_TOPUP_AMOUNT <= amount <= MAX_TOPUP_AMOUNT:
+        await callback.answer("Недопустимая сумма", show_alert=True)
+        return
+    await callback.message.answer(
+        "⚠️ <b>Оплата через СБП временно недоступна.</b>\n\n"
+        f"Вы выбрали пополнение на <b>{amount:,} ₽</b>. Денежные средства не списаны.\n"
+        "Мы сообщим, когда оплата станет доступна.".replace(",", " ")
     )
     await callback.answer()
 
@@ -126,13 +218,14 @@ async def unavailable_topup_method(callback: CallbackQuery):
 
 @router.callback_query(F.data.startswith("balance:amount:"))
 async def choose_fixed_amount(callback: CallbackQuery, session):
+    _PENDING_TOPUP.discard(callback.from_user.id)
     try:
         amount = int(callback.data.rsplit(":", 1)[1])
     except ValueError:
         await callback.answer("Некорректная сумма", show_alert=True)
         return
-    if not MIN_TOPUP_AMOUNT <= amount <= MAX_TOPUP_AMOUNT:
-        await callback.answer("Недопустимая сумма", show_alert=True)
+    if amount < MIN_TOPUP_AMOUNT:
+        await callback.answer(f"Минимальная сумма — {MIN_TOPUP_AMOUNT} ₽", show_alert=True)
         return
     await _create_stars_invoice(callback.message, session, callback.from_user.id, amount)
     await callback.answer()
@@ -143,7 +236,7 @@ async def request_topup_amount(callback: CallbackQuery):
     _PENDING_TOPUP.add(callback.from_user.id)
     await callback.message.answer(
         f"✍️ <b>Введите сумму пополнения</b>\n\n"
-        f"Целое число от {MIN_TOPUP_AMOUNT} до {MAX_TOPUP_AMOUNT} ₽.\n"
+        f"Введите целое число от {MIN_TOPUP_AMOUNT} ₽.\n"
         "Например: <code>100</code>.",
         reply_markup=_cancel_input_keyboard(),
     )
@@ -169,22 +262,51 @@ async def cancel_topup_amount(callback: CallbackQuery):
 
 
 @router.message(F.text)
-async def receive_topup_amount(message: Message, session):
+async def receive_sbp_amount(message: Message):
     telegram_id = message.from_user.id if message.from_user else None
-    if telegram_id is None or telegram_id not in _PENDING_TOPUP:
+    if telegram_id is None or telegram_id not in _PENDING_SBP:
         raise SkipHandler
 
-    raw = (message.text or "").strip().replace(" ", "")
+    raw = (message.text or "").strip().lower()
+    raw = raw.replace("₽", "").replace("руб.", "").replace("руб", "")
+    raw = re.sub(r"[\\s,]", "", raw)
     if not raw.isdigit():
-        await message.answer("Введите целое число в рублях, например 100.")
+        await message.answer("Введите сумму целым числом в рублях, например <code>750</code>.")
         return
 
     amount = int(raw)
     if not MIN_TOPUP_AMOUNT <= amount <= MAX_TOPUP_AMOUNT:
         await message.answer(
-            f"Минимальная сумма — {MIN_TOPUP_AMOUNT} ₽, максимальная — "
-            f"{MAX_TOPUP_AMOUNT} ₽. Введите другую сумму."
+            f"❗ Сумма должна быть от <b>{MIN_TOPUP_AMOUNT} ₽</b> до "
+            f"<b>{MAX_TOPUP_AMOUNT:,} ₽</b>. Введите другую сумму.".replace(",", " ")
         )
+        return
+
+    _PENDING_SBP.discard(telegram_id)
+    await message.answer(
+        "🧾 <b>Проверьте сумму пополнения</b>\n\n"
+        "Способ оплаты: <b>СБП</b>\n"
+        f"Сумма: <b>{amount:,} ₽</b>\n\n".replace(",", " ")
+        + "Если всё верно, нажмите «Оплатить через СБП».",
+        reply_markup=sbp_confirm_keyboard(amount),
+    )
+
+
+@router.message(F.text)
+async def receive_topup_amount(message: Message, session):
+    telegram_id = message.from_user.id if message.from_user else None
+    if telegram_id is None or telegram_id not in _PENDING_TOPUP:
+        raise SkipHandler
+
+    raw = (message.text or "").strip().lower().replace("₽", "").replace("руб.", "").replace("руб", "")
+    raw = re.sub(r"[\\s,]", "", raw)
+    if not raw.isdigit():
+        await message.answer("Введите целое число в рублях, например 100.")
+        return
+
+    amount = int(raw)
+    if amount < MIN_TOPUP_AMOUNT:
+        await message.answer(f"Минимальная сумма — {MIN_TOPUP_AMOUNT} ₽. Введите другую сумму.")
         return
 
     _PENDING_TOPUP.discard(telegram_id)
@@ -266,6 +388,7 @@ async def receive_successful_stars_payment(message: Message, session):
 @router.callback_query(F.data == "balance:profile")
 async def back_to_profile(callback: CallbackQuery, session):
     _PENDING_TOPUP.discard(callback.from_user.id)
+    _PENDING_SBP.discard(callback.from_user.id)
     user = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
     if user:
         await send_section(
@@ -282,7 +405,6 @@ async def back_to_profile(callback: CallbackQuery, session):
 # Crypto Bot top-up (amount in USD, paid in USDT; credited to the ₽ balance at the current rate)
 # ---------------------------------------------------------------------------
 CRYPTO_MIN_USD = 1
-CRYPTO_MAX_USD = 1000
 _PENDING_CRYPTO: dict[int, float] = {}  # telegram_id -> expiry (monotonic); self-expiring so it never gets stuck
 
 
@@ -314,6 +436,12 @@ async def _create_crypto_topup(message: Message, session, telegram_id: int, usd:
         rub = float(usd_to_rub(usd, rate))
         if rub <= 0:
             raise ValueError("bad rate")
+        await message.answer(
+            f"💱 <b>Расчёт пополнения</b>\n"
+            f"Сумма к оплате: <b>{usd} $</b> (USD/USDT)\n"
+            f"Актуальный курс: <b>1 USD = {rate:.2f} ₽</b>\n"
+            f"На баланс поступит: <b>{rub:.2f} ₽</b>."
+        )
     except Exception:
         log.exception("Could not get USD/RUB rate for crypto top-up")
         await session.rollback()
@@ -374,7 +502,8 @@ async def choose_crypto_method(callback: CallbackQuery, session):
         "Оплата принимается в USD/USDT. Баланс магазина всегда ведётся в рублях.\n"
         f"Текущий курс магазина: <b>1 USD = {rate:.2f} ₽</b>.\n"
         f"Например, 5 USD = <b>{5 * rate:.2f} ₽</b> на баланс.\n\n"
-        "Выберите сумму пополнения или введите свою.",
+        f"Минимальная сумма — <b>{CRYPTO_MIN_USD} $</b>.\n"
+        + "Выберите сумму кнопкой ниже или напишите сумму в чат самостоятельно (например, <code>5</code>).",
         reply_markup=topup_crypto_amount_keyboard(),
     )
     await callback.answer()
@@ -387,7 +516,7 @@ async def choose_crypto_amount(callback: CallbackQuery, session):
     except ValueError:
         await callback.answer("Некорректная сумма", show_alert=True)
         return
-    if not CRYPTO_MIN_USD <= usd <= CRYPTO_MAX_USD or not settings.crypto_pay_enabled:
+    if usd < CRYPTO_MIN_USD or not settings.crypto_pay_enabled:
         await callback.answer("Недопустимая сумма", show_alert=True)
         return
     await _create_crypto_topup(callback.message, session, callback.from_user.id, usd)
@@ -404,7 +533,7 @@ async def request_crypto_amount(callback: CallbackQuery):
     kb.button(text="✖️ Отмена", callback_data="balance:cryptocancel")
     await callback.message.answer(
         f"✍️ <b>Введите сумму в долларах</b>\n\n"
-        f"Целое число от {CRYPTO_MIN_USD} до {CRYPTO_MAX_USD} $. Например: <code>5</code>.",
+        f"Введите целое число не меньше {CRYPTO_MIN_USD} $ (например, <code>5</code>). Лимита сверху сейчас нет.",
         reply_markup=kb.as_markup(),
     )
     await callback.answer()
@@ -428,8 +557,8 @@ async def receive_crypto_amount(message: Message, session):
         await message.answer("Введите целое число в долларах, например 5.")
         return
     usd = int(raw)
-    if not CRYPTO_MIN_USD <= usd <= CRYPTO_MAX_USD:
-        await message.answer(f"Минимум {CRYPTO_MIN_USD} $, максимум {CRYPTO_MAX_USD} $. Введите другую сумму.")
+    if usd < CRYPTO_MIN_USD:
+        await message.answer(f"Минимальная сумма — {CRYPTO_MIN_USD} $. Введите другую сумму.")
         return
     _PENDING_CRYPTO.pop(telegram_id, None)
     await _create_crypto_topup(message, session, telegram_id, usd)

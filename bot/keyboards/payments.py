@@ -5,6 +5,7 @@ from config.settings import settings
 def payment_method_keyboard(product_id: int, quantity: int = 1):
     kb = InlineKeyboardBuilder()
     kb.button(text="⭐ Оплатить Telegram Stars", callback_data=f"buy:stars:{product_id}:{quantity}")
+    kb.button(text="🏦 Оплатить через СБП", callback_data=f"buy:platega:{product_id}:{quantity}")
     if settings.crypto_pay_enabled:
         kb.button(text="🪙 Оплатить криптой (Crypto Bot)", callback_data=f"buy:crypto:{product_id}:{quantity}")
     kb.button(text="💰 Оплатить с баланса", callback_data=f"buy:balance:{product_id}:{quantity}")
@@ -34,6 +35,7 @@ def insufficient_balance_keyboard():
 def topup_method_keyboard():
     kb = InlineKeyboardBuilder()
     kb.button(text="⭐ Telegram Stars", callback_data="balance:method:stars")
+    kb.button(text="🏦 СБП", callback_data="balance:method:sbp")
     if settings.crypto_pay_enabled:
         kb.button(text="🪙 Crypto Bot (USDT)", callback_data="balance:method:crypto")
     kb.button(text="⬅️ В профиль", callback_data="balance:profile")
@@ -73,4 +75,26 @@ def topup_crypto_amount_keyboard():
     kb.button(text="👤 В профиль", callback_data="balance:profile")
     kb.button(text="🏠 Главное меню", callback_data="menu:home")
     kb.adjust(2, 2, 1, 1, 1, 1)
+    return kb.as_markup()
+
+
+def sbp_amount_keyboard():
+    """Amounts for the SBP top-up review flow (no real payment is initiated yet)."""
+    kb = InlineKeyboardBuilder()
+    for amount in (100, 300, 500, 1000, 3000, 5000, 10000):
+        kb.button(text=f"🏦 {amount:,} ₽".replace(",", " "), callback_data=f"balance:sbp:amount:{amount}")
+    kb.button(text="✍️ Ввести сумму в чате", callback_data="balance:sbp:enter_amount")
+    kb.button(text="⬅️ К способам оплаты", callback_data="balance:topup")
+    kb.button(text="👤 В профиль", callback_data="balance:profile")
+    kb.button(text="🏠 Главное меню", callback_data="menu:home")
+    kb.adjust(2, 2, 2, 1, 1, 1, 1)
+    return kb.as_markup()
+
+
+def sbp_confirm_keyboard(amount: int):
+    kb = InlineKeyboardBuilder()
+    kb.button(text="🏦 Оплатить через СБП", callback_data=f"balance:sbp:pay:{amount}")
+    kb.button(text="⬅️ Выбрать другую сумму", callback_data="balance:method:sbp")
+    kb.button(text="👤 В профиль", callback_data="balance:profile")
+    kb.adjust(1)
     return kb.as_markup()
