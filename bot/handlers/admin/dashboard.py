@@ -10,6 +10,7 @@ import logging
 from decimal import Decimal, InvalidOperation
 from html import escape
 from config.settings import settings
+from config.constants import OrderStatus
 from database.models.order import Order
 from database.models.category import Category
 from database.models.product import Product
@@ -563,6 +564,7 @@ def _admin_commands_text():
         "/addkey PRODUCT_ID | CDK — добавить CDK\n"
         "/credit USER_ID СУММА — начислить баланс\n"
         "/orders — список заказов по страницам\n"
+        "/resend НОМЕР_ЗАКАЗА — повторно отправить товар по оплаченному заказу\n"
         "/linksupplier PRODUCT_ID SUPPLIER_ID — связать товар с поставщиком\n"
         "/supplierbalance — баланс Sandromania\n"
         "/supplierproducts — информация о каталоге поставщика\n"
@@ -821,6 +823,50 @@ async def orders(message: Message, session):
         return
     text, keyboard = await _get_detailed_orders(session, page=1, page_size=5)
     await message.answer(text, reply_markup=keyboard, disable_web_page_preview=True)
+
+
+@router.message(Command("resend"))
+async def resend_order(message: Message, session):
+    """Re-send goods for an already paid order (complete it first if still PAID)."""
+    if not is_admin(message):
+        return
+    parts = (message.text or "").split()
+    if len(parts) != 2 or not parts[1].isdigit():
+        await message.answer("Формат: /resend НОМЕР_ЗАКАЗА")
+        return
+    order_id = int(parts[1])
+    order = await session.get(Order, order_id)
+    if not order:
+        await message.answer(f"Заказ #{order_id} не найден.")
+        return
+    status = order.status
+    if status not in (OrderStatus.PAID.value, OrderStatus.COMPLETED.value):
+        await message.answer(
+            f"Заказ #{order_id} в статусе {status}: отправлять нечего. "
+            "Повторная отправка работает только для оплаченных заказов (PAID/COMPLETED)."
+        )
+        return
+    from services.order_delivery import send_order_delivery
+    from services.payment_service import fulfill_paid_order
+    try:
+        if status == OrderStatus.PAID.value:
+            await fulfill_paid_order(order_id, message.bot)
+            await session.refresh(order)
+            if order.status != OrderStatus.COMPLETED.value:
+                await message.answer(
+                    f"Заказ #{order_id} пока не завершён автоматически. Проверьте его статус и поставку."
+                )
+                return
+        else:
+            sent = await send_order_delivery(message.bot, order_id)
+            if not sent:
+                await message.answer(f"У заказа #{order_id} нет данных для отправки (нет выданных ключей).")
+                return
+    except Exception as exc:
+        log.exception("Admin resend failed: order_id=%s", order_id)
+        await message.answer(f"Не удалось отправить заказ #{order_id}: {type(exc).__name__}. Подробности в логах.")
+        return
+    await message.answer(f"Готово: данные заказа #{order_id} отправлены покупателю.")
 
 
 @router.message(Command("linksupplier"))

@@ -1,5 +1,6 @@
 import secrets
 import logging
+from html import escape
 from aiogram import Router, F
 from aiogram.types import CallbackQuery, PreCheckoutQuery, LabeledPrice, Message
 from aiogram.fsm.context import FSMContext
@@ -460,6 +461,7 @@ async def create_platega_order(callback: CallbackQuery, session, product_id: int
         invoice = await PlategaClient().create_invoice(
             amount=total_price, currency=settings.currency,
             payload=f"order-{order.id}", description=f"BDAKA SHOP — заказ #{order.id}",
+            telegram_id=callback.from_user.id,
         )
         payment.external_id = invoice["external_id"]
         payment.payment_url = invoice["url"]
@@ -474,11 +476,14 @@ async def create_platega_order(callback: CallbackQuery, session, product_id: int
         await callback.answer("Ошибка создания платежа", show_alert=True)
         return
 
+    quantity_line = f"Количество: {quantity}\n" if quantity > 1 else ""
     await callback.message.answer(
-        f"🧾 <b>Заказ #{order.id} создан</b>"
-        f"Товар: {product.name}"
-        f"К оплате: <b>{product.price:.2f} ₽</b>"
-        "После оплаты вернитесь в бот. Товар будет выдан после подтверждения Platega.",
+        f"🧾 <b>Заказ #{order.id} создан</b>\n"
+        f"Товар: {escape(product.name)}\n"
+        f"{quantity_line}"
+        f"К оплате: <b>{total_price:.2f} ₽</b>\n\n"
+        "После оплаты товар придёт автоматически. Если этого не произошло в течение минуты — "
+        "нажмите «Проверить оплату».",
         reply_markup=invoice_keyboard(invoice["url"], order.id),
     )
     await callback.answer("Счёт создан")
@@ -526,27 +531,54 @@ async def check_payment(callback: CallbackQuery, session):
             await callback.answer("Не удалось проверить статус. Попробуйте позже.", show_alert=True)
         return
     if payment.status == "CONFIRMED":
-        await callback.answer("Оплата подтверждена. Если товар ещё не пришёл, заказ обрабатывается.", show_alert=True)
+        # A previous callback may have confirmed the payment while fulfilment
+        # was interrupted. Reconcile the order and resume the idempotent flow.
+        from services.payment_service import fulfill_paid_order
+        order = await session.get(Order, order_id)
+        if order and order.status == OrderStatus.PENDING.value:
+            order.status = OrderStatus.PAID.value
+            await session.commit()
+        if order and order.status == OrderStatus.PAID.value:
+            await fulfill_paid_order(order_id, callback.bot)
+        elif order and order.status == OrderStatus.COMPLETED.value:
+            try:
+                sent = await send_order_delivery(callback.bot, order_id)
+            except Exception:
+                log.exception("Re-sending delivery failed: order_id=%s", order_id)
+                sent = False
+            await callback.answer(
+                "Заказ уже выполнен — отправил данные ещё раз." if sent
+                else "Заказ выполнен, но данные не удалось отправить. Напишите в поддержку.",
+                show_alert=True,
+            )
+            return
+        await callback.answer("Оплата подтверждена. Проверяю выдачу заказа.", show_alert=True)
         return
     if not payment.external_id:
         await callback.answer("Платёж ещё создаётся", show_alert=True)
         return
     try:
         state = await PlategaClient().get_transaction(payment.external_id)
-        status = str(state.get("status", "")).upper()
+        status = str(state.get("status") or state.get("state") or "").upper()
         if status == "CONFIRMED":
-            details = state.get("paymentDetails") or {}
+            # Status API response shape differs between payment methods; use
+            # nested values when present and our saved invoice values otherwise.
+            details = state.get("paymentDetails") or state.get("payment_details") or {}
             from services.payment_service import process_platega_callback
             await process_platega_callback({
-                "id": payment.external_id,
-                "amount": details.get("amount", state.get("amount")),
-                "currency": details.get("currency", state.get("currency")),
-                "status": "CONFIRMED",
+                "transactionId": state.get("transactionId") or state.get("id") or payment.external_id,
+                "amount": details.get("amount", state.get("amount", payment.amount)),
+                "currency": details.get("currency", state.get("currency", settings.currency)),
+                "status": status,
                 "payload": state.get("payload") or payment.payload,
             }, callback.bot)
             await callback.answer("Оплата подтверждена. Выдача товара запущена.", show_alert=True)
         else:
-            await callback.answer(f"Статус платежа: {status or 'неизвестен'}", show_alert=True)
+            status_text = {
+                "PENDING": "ожидаем оплату", "CANCELED": "платёж отменён",
+                "CANCELLED": "платёж отменён", "CHARGEBACKED": "платёж возвращён",
+            }.get(status, status or "неизвестен")
+            await callback.answer(f"Статус платежа: {status_text}", show_alert=True)
     except Exception:
         log.exception("Payment status check failed: order_id=%s", order_id)
         await callback.answer("Не удалось проверить статус. Попробуйте позже.", show_alert=True)

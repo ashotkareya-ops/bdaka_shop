@@ -29,11 +29,13 @@ class Settings(BaseSettings):
     sandromania_poll_interval: float = 2.0
     supplier_sync_interval_seconds: int = Field(default=14400, alias="SUPPLIER_SYNC_INTERVAL_SECONDS")
 
-    platega_base_url: str = "https://app.platega.io"
+    platega_base_url: str = "https://api.payplatform.cc"
     platega_merchant_id: str = ""
     platega_secret: str = ""
-    platega_webhook_host: str = "127.0.0.1"
-    platega_webhook_port: int = 8080
+    platega_return_url: str = "https://t.me/bdakastore_bot"
+    platega_failed_url: str = "https://t.me/bdakastore_bot"
+    platega_webhook_host: str = "0.0.0.0"
+    platega_webhook_port: int = 80
     platega_webhook_path: str = "/api/payments/platega/webhook"
 
     # Crypto Pay (Crypto Bot): https://help.crypt.bot/crypto-pay-api

@@ -20,16 +20,19 @@ class PlategaClient:
             "Accept": "application/json",
         }
 
-    async def create_invoice(self, amount: float, currency: str, payload: str, description: str):
+    async def create_invoice(self, amount: float, currency: str, payload: str, description: str, telegram_id: int):
         body = {
             "paymentDetails": {"amount": round(float(amount), 2), "currency": currency},
             "description": description[:250],
             "payload": payload,
+            "return": settings.platega_return_url,
+            "failedUrl": settings.platega_failed_url,
+            "metadata": {"user_email": f"{int(telegram_id)}@telegram.org"},
         }
         # Without paymentMethod Platega can show the methods enabled for this merchant.
         async with httpx.AsyncClient(timeout=25.0) as client:
             response = await client.post(
-                f"{self.base_url}/transaction/process",
+                f"{self.base_url}/v2/transaction/process",
                 headers=self._headers(), json=body,
             )
         try:

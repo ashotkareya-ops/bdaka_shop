@@ -16,7 +16,7 @@ from services.balance_service import add_balance
 from bot.keyboards.payments import (
     topup_amount_keyboard, topup_method_keyboard,
     topup_crypto_amount_keyboard, topup_invoice_keyboard,
-    sbp_amount_keyboard, sbp_confirm_keyboard,
+    sbp_amount_keyboard, sbp_confirm_keyboard, platega_topup_amount_keyboard,
 )
 from config.settings import settings
 from bot.keyboards.profile import profile_keyboard
@@ -27,6 +27,7 @@ log = logging.getLogger(__name__)
 
 _PENDING_TOPUP: set[int] = set()
 _PENDING_SBP: set[int] = set()
+_PENDING_PLATEGA_TOPUP: set[int] = set()
 MIN_TOPUP_AMOUNT = 10
 MAX_TOPUP_AMOUNT = 10000
 RUB_PER_STAR = 0.95
@@ -81,13 +82,59 @@ async def _create_stars_invoice(message: Message, session, telegram_id: int, amo
     )
 
 
+async def _create_platega_topup(message: Message, session, telegram_id: int, amount: int):
+    if not settings.platega_enabled:
+        await message.answer("Оплата Platega пока не настроена. Обратитесь в поддержку.")
+        return
+    user = await session.scalar(
+        select(User).where(User.telegram_id == telegram_id).with_for_update()
+    )
+    if not user:
+        await message.answer("Сначала нажмите /start.")
+        return
+
+    payment = Payment(
+        user_id=user.id, order_id=None, amount=float(amount), provider="platega",
+        status="CREATING", payload="",
+    )
+    session.add(payment)
+    await session.flush()
+    payment.payload = f"topup-{payment.id}"
+    await session.commit()
+
+    try:
+        from payments.providers.platega import PlategaClient
+        invoice = await PlategaClient().create_invoice(
+            amount=amount, currency=settings.currency, payload=payment.payload,
+            description=f"BDAKA SHOP — пополнение баланса #{payment.id}",
+            telegram_id=telegram_id,
+        )
+        payment.external_id = invoice["external_id"]
+        payment.payment_url = invoice["url"]
+        payment.status = "PENDING"
+        await session.commit()
+    except Exception:
+        log.exception("Could not create Platega top-up invoice payment_id=%s", payment.id)
+        payment.status = "FAILED"
+        await session.commit()
+        await message.answer("Не удалось создать счёт. Деньги не списаны. Попробуйте позже.")
+        return
+
+    await message.answer(
+        f"🧾 <b>Счёт на пополнение создан</b>\n"
+        f"К оплате: <b>{amount} ₽</b>\n"
+        "Баланс пополнится автоматически после подтверждения оплаты Platega.",
+        reply_markup=topup_invoice_keyboard(invoice["url"], payment.id),
+    )
+
+
 async def _show_topup_methods(target):
     await send_section(
         target,
         "wallet.png",
         "💳 <b>ПОПОЛНЕНИЕ БАЛАНСА</b>\n\n"
-        "Выберите способ оплаты. Для цифровых товаров внутри Telegram "
-        "доступна оплата через Telegram Stars.",
+        "Выберите способ пополнения внутреннего баланса. Для покупок цифровых товаров "
+        "внутри Telegram используйте Telegram Stars в соответствии с правилами платформы.",
         reply_markup=topup_method_keyboard(),
     )
 
@@ -207,13 +254,67 @@ async def sbp_payment_placeholder(callback: CallbackQuery):
     await callback.answer()
 
 
-@router.callback_query(F.data.in_({"balance:method:platega", "balance:method:crypto_pro"}))
-async def unavailable_topup_method(callback: CallbackQuery):
-    method_name = "Platega" if callback.data.endswith("platega") else "Crypto Pro"
-    await callback.answer(
-        f"{method_name} пока недоступен. Используйте Telegram Stars.",
-        show_alert=True,
+@router.callback_query(F.data == "balance:method:platega")
+async def choose_platega_topup(callback: CallbackQuery):
+    if not settings.platega_enabled:
+        await callback.answer("Platega пока не настроена", show_alert=True)
+        return
+    _PENDING_TOPUP.discard(callback.from_user.id)
+    _PENDING_SBP.discard(callback.from_user.id)
+    _PENDING_PLATEGA_TOPUP.discard(callback.from_user.id)
+    await send_section(
+        callback.message, "wallet.png",
+        "🏦 <b>ПОПОЛНЕНИЕ ЧЕРЕЗ PLATEGA</b>\n\n"
+        f"Введите сумму от {MIN_TOPUP_AMOUNT} до {MAX_TOPUP_AMOUNT} ₽ или выберите готовую.",
+        reply_markup=platega_topup_amount_keyboard(),
     )
+    await callback.answer()
+
+
+@router.callback_query(F.data.startswith("balance:platega:amount:"))
+async def choose_platega_topup_amount(callback: CallbackQuery, session):
+    try:
+        amount = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректная сумма", show_alert=True)
+        return
+    if not MIN_TOPUP_AMOUNT <= amount <= MAX_TOPUP_AMOUNT:
+        await callback.answer("Сумма должна быть от 10 до 10 000 ₽", show_alert=True)
+        return
+    await _create_platega_topup(callback.message, session, callback.from_user.id, amount)
+    await callback.answer()
+
+
+@router.callback_query(F.data == "balance:platega:enter_amount")
+async def request_platega_topup_amount(callback: CallbackQuery):
+    _PENDING_PLATEGA_TOPUP.add(callback.from_user.id)
+    await callback.message.answer(
+        f"✍️ Введите сумму пополнения через Platega от {MIN_TOPUP_AMOUNT} до {MAX_TOPUP_AMOUNT} ₽."
+    )
+    await callback.answer()
+
+
+@router.message(F.text)
+async def receive_platega_topup_amount(message: Message, session):
+    telegram_id = message.from_user.id if message.from_user else None
+    if telegram_id is None or telegram_id not in _PENDING_PLATEGA_TOPUP:
+        raise SkipHandler
+    raw = (message.text or "").strip().lower().replace("₽", "").replace("руб.", "").replace("руб", "")
+    raw = re.sub(r"[\s,]", "", raw)
+    if not raw.isdigit():
+        await message.answer("Введите целую сумму в рублях, например 750.")
+        return
+    amount = int(raw)
+    if not MIN_TOPUP_AMOUNT <= amount <= MAX_TOPUP_AMOUNT:
+        await message.answer(f"Сумма должна быть от {MIN_TOPUP_AMOUNT} до {MAX_TOPUP_AMOUNT} ₽.")
+        return
+    _PENDING_PLATEGA_TOPUP.discard(telegram_id)
+    await _create_platega_topup(message, session, telegram_id, amount)
+
+
+@router.callback_query(F.data == "balance:method:crypto_pro")
+async def unavailable_crypto_pro_topup(callback: CallbackQuery):
+    await callback.answer("Этот способ пока недоступен.", show_alert=True)
 
 
 @router.callback_query(F.data.startswith("balance:amount:"))
@@ -575,7 +676,7 @@ async def check_crypto_topup(callback: CallbackQuery, session):
         select(Payment).join(User, Payment.user_id == User.id).where(
             Payment.id == payment_id,
             User.telegram_id == callback.from_user.id,
-            Payment.provider == "cryptobot",
+            Payment.provider.in_({"cryptobot", "platega"}),
             Payment.order_id.is_(None),
         )
     )
@@ -587,6 +688,69 @@ async def check_crypto_topup(callback: CallbackQuery, session):
         return
     if not payment.external_id:
         await callback.answer("Счёт ещё создаётся", show_alert=True)
+        return
+    if payment.provider == "platega":
+        # Snapshot ORM values before any rollback. SQLAlchemy expires ORM
+        # attributes on rollback; accessing them afterwards can raise
+        # MissingGreenlet with AsyncSession.
+        platega_external_id = str(payment.external_id)
+        platega_payload = payment.payload
+        platega_payment_id = payment.id
+
+        try:
+            from payments.providers.platega import PlategaClient
+            from services.payment_service import process_platega_callback
+
+            state = await PlategaClient().get_transaction(platega_external_id)
+            status = str(state.get("status") or state.get("state") or "").upper()
+
+            if status == "CONFIRMED":
+                details = (
+                    state.get("paymentDetails")
+                    or state.get("payment_details")
+                    or {}
+                )
+                transaction_id = str(
+                    state.get("transactionId")
+                    or state.get("transaction_id")
+                    or state.get("id")
+                    or platega_external_id
+                )
+                callback_data = {
+                    "id": transaction_id,
+                    "status": status,
+                    "payload": state.get("payload") or platega_payload,
+                }
+
+                amount = details.get("amount", state.get("amount"))
+                currency = details.get("currency", state.get("currency"))
+                if amount not in (None, ""):
+                    callback_data["amount"] = amount
+                if currency not in (None, ""):
+                    callback_data["currency"] = currency
+
+                # End the handler's transaction before the callback processor
+                # opens its own independent SessionLocal transaction.
+                await session.rollback()
+                await process_platega_callback(callback_data, callback.bot)
+                await callback.answer(
+                    "Оплата подтверждена, баланс пополнен.",
+                    show_alert=True,
+                )
+            else:
+                await callback.answer(
+                    f"Статус платежа: {status or 'неизвестен'}",
+                    show_alert=True,
+                )
+        except Exception:
+            log.exception(
+                "Platega top-up status check failed: payment_id=%s",
+                platega_payment_id,
+            )
+            await callback.answer(
+                "Не удалось проверить статус. Попробуйте позже.",
+                show_alert=True,
+            )
         return
     try:
         from payments.providers.cryptobot import CryptoBotClient

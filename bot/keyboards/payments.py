@@ -35,7 +35,7 @@ def insufficient_balance_keyboard():
 def topup_method_keyboard():
     kb = InlineKeyboardBuilder()
     kb.button(text="⭐ Telegram Stars", callback_data="balance:method:stars")
-    kb.button(text="🏦 СБП", callback_data="balance:method:sbp")
+    kb.button(text="🏦 Platega (СБП и другие способы)", callback_data="balance:method:platega")
     if settings.crypto_pay_enabled:
         kb.button(text="🪙 Crypto Bot (USDT)", callback_data="balance:method:crypto")
     kb.button(text="⬅️ В профиль", callback_data="balance:profile")
@@ -97,4 +97,15 @@ def sbp_confirm_keyboard(amount: int):
     kb.button(text="⬅️ Выбрать другую сумму", callback_data="balance:method:sbp")
     kb.button(text="👤 В профиль", callback_data="balance:profile")
     kb.adjust(1)
+    return kb.as_markup()
+
+
+def platega_topup_amount_keyboard():
+    kb = InlineKeyboardBuilder()
+    for amount in (100, 300, 500, 1000, 3000, 5000, 10000):
+        kb.button(text=f"🏦 {amount:,} ₽".replace(",", " "), callback_data=f"balance:platega:amount:{amount}")
+    kb.button(text="✍️ Ввести сумму", callback_data="balance:platega:enter_amount")
+    kb.button(text="⬅️ К способам оплаты", callback_data="balance:topup")
+    kb.button(text="👤 В профиль", callback_data="balance:profile")
+    kb.adjust(2, 2, 2, 1, 1, 1)
     return kb.as_markup()

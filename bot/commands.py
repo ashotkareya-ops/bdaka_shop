@@ -26,6 +26,7 @@ ADMIN_COMMANDS = BUYER_COMMANDS + [
     BotCommand(command="addkey", description="Добавить CDK на склад"),
     BotCommand(command="credit", description="Начислить баланс пользователю"),
     BotCommand(command="orders", description="Последние заказы"),
+    BotCommand(command="resend", description="Повторно отправить товар по заказу"),
     BotCommand(command="linksupplier", description="Связать товар с поставщиком"),
     BotCommand(command="supplierbalance", description="Баланс Sandromania"),
     BotCommand(command="supplierproducts", description="Информация о каталоге поставщика"),

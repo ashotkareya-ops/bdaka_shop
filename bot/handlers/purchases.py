@@ -36,7 +36,14 @@ async def purchases(callback: CallbackQuery, session):
 
     kb = InlineKeyboardBuilder()
     for order, product in rows:
-        status = "✅" if order.status == "COMPLETED" else "⏳" if order.status == "PROCESSING" else "🧾"
+        status = {
+            "COMPLETED": "✅",
+            "PROCESSING": "⚙️",
+            "PAID": "💳",
+            "PENDING": "🕓",
+            "FAILED": "❌",
+            "CANCELLED": "🚫",
+        }.get(order.status, "📦")
         kb.button(
             text=f"{status} {product.name[:32]} · #{order.id}",
             callback_data=f"order:open:{order.id}",
@@ -68,7 +75,14 @@ async def purchases_command(message: Message, session):
     )).all()
     kb = InlineKeyboardBuilder()
     for order, product in rows:
-        status = "✅" if order.status == "COMPLETED" else "⏳" if order.status == "PROCESSING" else "🧾"
+        status = {
+            "COMPLETED": "✅",
+            "PROCESSING": "⚙️",
+            "PAID": "💳",
+            "PENDING": "🕓",
+            "FAILED": "❌",
+            "CANCELLED": "🚫",
+        }.get(order.status, "📦")
         kb.button(
             text=f"{status} {product.name[:32]} · #{order.id}",
             callback_data=f"order:open:{order.id}",
