@@ -114,6 +114,10 @@ async def product_details(callback: CallbackQuery, session):
         )
     ) or 0
 
+    if not local_stock:
+        from services.supplier_sync import refresh_price_for_display
+        await refresh_price_for_display(session, product)
+
     if local_stock:
         stock_text = f"🟢 В наличии: {local_stock} шт."
         can_buy = True

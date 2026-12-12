@@ -15,7 +15,7 @@ class Settings(BaseSettings):
     shop_reviews_url: str = "https://t.me/bdaka_reviews"
     shop_news_url: str = "https://t.me/bdaka_store"
     shop_chat_url: str = "https://t.me/+jBNfIlXR13RhNmUy"
-    shop_support_url: str = "https://t.me/bdaka1"
+    shop_support_url: str = ""
 
     sandromania_base_url: str = "https://api.sandromania.shop"
     sandromania_api_key: str = ""
@@ -37,6 +37,10 @@ class Settings(BaseSettings):
     platega_webhook_host: str = "0.0.0.0"
     platega_webhook_port: int = 80
     platega_webhook_path: str = "/api/payments/platega/webhook"
+    # How often unfinished Platega/Crypto Pay payments are re-checked via API.
+    # This is the safety net for lost or unreachable webhooks.
+    payment_poll_interval: float = Field(default=20.0, alias="PAYMENT_POLL_INTERVAL")
+    partner_worker_poll_interval: float = Field(default=5.0, alias="PARTNER_WORKER_POLL_INTERVAL")
 
     # Crypto Pay (Crypto Bot): https://help.crypt.bot/crypto-pay-api
     crypto_pay_token: str = Field(default="", alias="CRYPTO_PAY_TOKEN")

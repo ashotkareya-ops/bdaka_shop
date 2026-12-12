@@ -109,7 +109,14 @@ async def open_order_delivery(callback: CallbackQuery, session):
         await callback.answer("Заказ не найден", show_alert=True)
         return
     if order.status != "COMPLETED":
-        await callback.answer(f"Статус заказа: {order.status}", show_alert=True)
+        hints = {
+            "PENDING": "⏳ Ожидает оплаты. Если вы уже оплатили — подождите минуту, товар придёт автоматически.",
+            "PAID": "✅ Оплачен, товар выдаётся. Это займёт меньше минуты.",
+            "PROCESSING": "⚙️ Заказ обрабатывается. Если ждёте дольше 15 минут — напишите в поддержку.",
+            "FAILED": "❌ Заказ не был оплачен или не создан. Деньги не списаны.",
+            "CANCELLED": "🚫 Заказ отменён.",
+        }
+        await callback.answer(hints.get(order.status, f"Статус заказа: {order.status}"), show_alert=True)
         return
     sent = await send_order_delivery(callback.bot, order_id)
     if sent:

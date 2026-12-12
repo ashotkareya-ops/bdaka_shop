@@ -212,7 +212,7 @@ class SandromaniaClient:
         deliveries = _find_deliveries(created)
         status = _find_status(created)
 
-        if delivery or len(deliveries) >= quantity:
+        if len(deliveries) >= quantity or (quantity == 1 and delivery):
             first_delivery = delivery[0] if delivery else deliveries[0]
             return {
                 "order_id": order_id or "",
@@ -254,7 +254,7 @@ class SandromaniaClient:
             deliveries = _find_deliveries(current)
             status = _find_status(current) or status
 
-            if delivery or len(deliveries) >= quantity:
+            if len(deliveries) >= quantity or (quantity == 1 and delivery):
                 first_delivery = delivery[0] if delivery else deliveries[0]
                 return {
                     "order_id": order_id,

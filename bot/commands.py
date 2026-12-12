@@ -12,6 +12,7 @@ BUYER_COMMANDS = [
     BotCommand(command="purchases", description="Мои покупки и заказы"),
     BotCommand(command="transactions", description="История операций"),
     BotCommand(command="links", description="Полезные ссылки и поддержка"),
+    BotCommand(command="cancel", description="Отменить текущее действие"),
     BotCommand(command="help", description="Список команд покупателя"),
 ]
 
@@ -26,13 +27,15 @@ ADMIN_COMMANDS = BUYER_COMMANDS + [
     BotCommand(command="addkey", description="Добавить CDK на склад"),
     BotCommand(command="credit", description="Начислить баланс пользователю"),
     BotCommand(command="orders", description="Последние заказы"),
-    BotCommand(command="resend", description="Повторно отправить товар по заказу"),
     BotCommand(command="linksupplier", description="Связать товар с поставщиком"),
     BotCommand(command="supplierbalance", description="Баланс Sandromania"),
     BotCommand(command="supplierproducts", description="Информация о каталоге поставщика"),
     BotCommand(command="syncsupplier", description="Синхронизировать каталог"),
     BotCommand(command="setprice", description="Установить розничную цену"),
     BotCommand(command="setmarkup", description="Установить наценку поставщика"),
+    BotCommand(command="stuck", description="Оплачено, но не выдано"),
+    BotCommand(command="checkpay", description="Перепроверить оплату заказа"),
+    BotCommand(command="resend", description="Повторно отправить данные заказа"),
 ]
 
 async def register_bot_commands(bot, admin_ids: set[int]):

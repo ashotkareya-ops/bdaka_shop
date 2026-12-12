@@ -1,13 +1,10 @@
 from aiogram import Router, F
 from aiogram.types import Message, CallbackQuery
-from aiogram.fsm.context import FSMContext
-from aiogram.fsm.state import State, StatesGroup
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 import hashlib
 import secrets
 import logging
-from html import escape
 from utils.partner_crypto import encrypt_partner_secret
 from datetime import datetime
 from sqlalchemy import text
@@ -16,25 +13,9 @@ from database.models.user import User
 from config.settings import settings
 from bot.keyboards.profile import profile_keyboard
 from bot.utils.section_media import send_section
-from services.shop_settings import get_shop_setting, set_shop_setting
+from services.shop_settings import get_shop_setting, support_username
 
 router = Router()
-
-
-class ShopSettingStates(StatesGroup):
-    waiting_for_value = State()
-
-
-SHOP_SETTING_FIELDS = {
-    "channel_id": ("required_channel_id", "ID или @username обязательного канала", False),
-    "channel_url": ("required_channel_url", "Ссылка для вступления в обязательный канал", True),
-    "chat_id": ("required_chat_id", "ID или @username обязательной группы (пусто — отключить проверку группы)", False),
-    "chat_url": ("required_chat_url", "Ссылка-приглашение в обязательную группу", True),
-    "news": ("shop_news_url", "Ссылка на канал новостей", True),
-    "chat": ("shop_chat_url", "Ссылка на чат магазина", True),
-    "support": ("shop_support_url", "Ссылка на поддержку", True),
-    "reviews": ("shop_reviews_url", "Ссылка на отзывы", True),
-}
 log = logging.getLogger(__name__)
 
 PRIVACY_TEXT = r"""🔐 <b>ПОЛИТИКА КОНФИДЕНЦИАЛЬНОСТИ BDAKA SHOP</b>
@@ -64,13 +45,13 @@ PRIVACY_TEXT = r"""🔐 <b>ПОЛИТИКА КОНФИДЕНЦИАЛЬНОСТИ
 Данные хранятся столько, сколько необходимо для указанных целей, исполнения обязательств и соблюдения установленных законом сроков. Магазин принимает разумные организационные и технические меры для защиты данных от неправомерного доступа, изменения, раскрытия или уничтожения.
 
 <b>6. Права пользователя и обращения</b>
-Пользователь может обратиться за уточнением сведений, сообщить об ошибке или запросить прекращение обработки данных, если для их дальнейшего хранения и обработки нет законного основания. Для обращения воспользуйтесь актуальной кнопкой «Поддержка» в разделе «Полезные ссылки» бота.
+Пользователь может обратиться за уточнением сведений, сообщить об ошибке или запросить прекращение обработки данных, если для их дальнейшего хранения и обработки нет законного основания. Для обращения напишите в поддержку: {{SUPPORT_CONTACT}}.
 
 <b>7. Изменение Политики</b>
 Магазин вправе обновлять Политику. Актуальная редакция доступна в разделе «Профиль» Telegram-бота BDAKA SHOP. Продолжение использования бота после публикации изменений означает ознакомление пользователя с обновлённой редакцией.
 
 <b>8. Контакты</b>
-По вопросам обработки данных и работы Магазина воспользуйтесь кнопкой «Поддержка» в разделе «Полезные ссылки».
+По вопросам обработки данных и работы Магазина: {{SUPPORT_URL}}
 """
 
 AGREEMENT_TEXT = r"""📄 <b>ПОЛЬЗОВАТЕЛЬСКОЕ СОГЛАШЕНИЕ BDAKA SHOP</b>
@@ -98,17 +79,17 @@ AGREEMENT_TEXT = r"""📄 <b>ПОЛЬЗОВАТЕЛЬСКОЕ СОГЛАШЕНИ
 Магазин не отвечает за невозможность использования товара вследствие нарушения пользователем инструкции, передачи данных доступа третьим лицам, изменения условий стороннего сервиса или иных обстоятельств вне контроля Магазина. Это положение не ограничивает права пользователя, которые не могут быть ограничены законом.
 
 <b>8. Поддержка</b>
-По вопросам оплаты, получения товара, качества и возврата воспользуйтесь актуальной кнопкой «Поддержка» в разделе «Полезные ссылки».
+По вопросам оплаты, получения товара, качества и возврата обратитесь в поддержку: {{SUPPORT_CONTACT}}.
 
 <b>9. Изменение Соглашения</b>
 Магазин может обновлять Соглашение. Актуальная редакция доступна в разделе «Профиль» Telegram-бота BDAKA SHOP. Новая редакция применяется с момента её публикации, если иное не указано в тексте изменений.
 
 <b>10. Контакты</b>
-Поддержка BDAKA SHOP доступна через кнопку «Поддержка» в разделе «Полезные ссылки».
+Поддержка BDAKA SHOP: {{SUPPORT_URL}}
 """
 
 
-async def _send_profile(target, user):
+async def _send_profile(target, user, session):
     text = (
         "👤 <b>ПРОФИЛЬ</b>\n"
         f"🆔 ID: <code>{user.telegram_id}</code>\n"
@@ -116,7 +97,7 @@ async def _send_profile(target, user):
         f"🛍 Покупок: <b>{user.purchase_count}</b>\n\n"
         "Выберите нужный раздел:"
     )
-    await send_section(target, "profile.png", text, reply_markup=profile_keyboard(user.telegram_id in settings.admins))
+    await send_section(target, "profile.png", text, reply_markup=await profile_keyboard(session))
 
 
 def _document_keyboard():
@@ -153,7 +134,7 @@ async def profile(message: Message, session):
     if not user:
         await message.answer("Сначала нажмите /start")
         return
-    await _send_profile(message, user)
+    await _send_profile(message, user, session)
 
 
 @router.callback_query(F.data == "menu:profile")
@@ -163,17 +144,25 @@ async def profile_from_home(callback: CallbackQuery, session):
     if not user:
         await callback.message.answer("Сначала нажмите /start")
         return
-    await _send_profile(callback.message, user)
+    await _send_profile(callback.message, user, session)
 
 
 @router.callback_query(F.data == "profile:privacy")
-async def profile_privacy(callback: CallbackQuery):
-    await _show_document(callback, PRIVACY_TEXT)
+async def profile_privacy(callback: CallbackQuery, session):
+    support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
+    support_name = support_username(support_url) if support_url else "поддержка не настроена"
+    contact = f"{support_name} — {support_url}" if support_url else "поддержка не настроена"
+    document = PRIVACY_TEXT.replace("{{SUPPORT_CONTACT}}", contact).replace("{{SUPPORT_URL}}", support_url or "поддержка не настроена")
+    await _show_document(callback, document)
 
 
 @router.callback_query(F.data == "profile:agreement")
-async def profile_agreement(callback: CallbackQuery):
-    await _show_document(callback, AGREEMENT_TEXT)
+async def profile_agreement(callback: CallbackQuery, session):
+    support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
+    support_name = support_username(support_url) if support_url else "поддержка не настроена"
+    contact = f"{support_name} — {support_url}" if support_url else "поддержка не настроена"
+    document = AGREEMENT_TEXT.replace("{{SUPPORT_CONTACT}}", contact).replace("{{SUPPORT_URL}}", support_url or "поддержка не настроена")
+    await _show_document(callback, document)
 
 
 @router.callback_query(F.data == "profile:home")
@@ -183,92 +172,12 @@ async def profile_home(callback: CallbackQuery, session):
     if not user:
         await callback.message.answer("Пользователь не найден")
         return
-    await _send_profile(callback.message, user)
+    await _send_profile(callback.message, user, session)
 
 
 # ---------------------------------------------------------------------------
 # Partner API access. Secret Key is shown once; only encrypted at rest.
 # ---------------------------------------------------------------------------
-
-def _shop_settings_keyboard():
-    kb = InlineKeyboardBuilder()
-    labels = {
-        "channel_id": "🆔 ID канала для проверки", "channel_url": "🔗 Ссылка на канал",
-        "chat_id": "🆔 ID группы для проверки", "chat_url": "🔗 Ссылка на группу",
-        "news": "📢 Канал новостей", "chat": "💬 Чат магазина",
-        "support": "🎧 Поддержка", "reviews": "⭐ Отзывы",
-    }
-    for key, label in labels.items():
-        kb.button(text=label, callback_data=f"shopsettings:edit:{key}")
-    kb.button(text="↩️ Назад в профиль", callback_data="profile:home")
-    kb.adjust(1)
-    return kb.as_markup()
-
-
-@router.callback_query(F.data == "shopsettings:home")
-async def shop_settings_home(callback: CallbackQuery, session):
-    if callback.from_user.id not in settings.admins:
-        await callback.answer("Недостаточно прав.", show_alert=True)
-        return
-    await callback.answer()
-    values = []
-    for key, title, _ in SHOP_SETTING_FIELDS.values():
-        value = await get_shop_setting(session, key)
-        values.append(f"• <b>{title}:</b> <code>{escape(value or 'не задано')}</code>")
-    await callback.message.answer(
-        "⚙️ <b>НАСТРОЙКИ ССЫЛОК И ПРОВЕРКИ ПОДПИСКИ</b>\n\n"
-        "Здесь можно менять ссылки и параметры проверки без редактирования кода. Бот должен быть администратором обязательного канала и группы, чтобы Telegram разрешал проверять участников.\n\n" + "\n".join(values),
-        reply_markup=_shop_settings_keyboard(),
-    )
-
-
-@router.callback_query(F.data.startswith("shopsettings:edit:"))
-async def shop_settings_edit(callback: CallbackQuery, state: FSMContext):
-    if callback.from_user.id not in settings.admins:
-        await callback.answer("Недостаточно прав.", show_alert=True)
-        return
-    field = callback.data.rsplit(":", 1)[-1]
-    if field not in SHOP_SETTING_FIELDS:
-        await callback.answer("Неизвестная настройка.", show_alert=True)
-        return
-    _, prompt, is_url = SHOP_SETTING_FIELDS[field]
-    await state.update_data(shop_setting_field=field, shop_setting_is_url=is_url)
-    await state.set_state(ShopSettingStates.waiting_for_value)
-    await callback.answer()
-    await callback.message.answer(
-        f"✏️ <b>{prompt}</b>\n\nОтправьте новое значение одним сообщением. "
-        + ("Отправьте off, чтобы отключить проверку группы." if field == "chat_id" else "Для отмены отправьте /cancel.")
-    )
-
-
-@router.message(ShopSettingStates.waiting_for_value)
-async def shop_settings_save(message: Message, state: FSMContext, session):
-    if message.from_user.id not in settings.admins:
-        await state.clear()
-        return
-    data = await state.get_data()
-    field = data.get("shop_setting_field")
-    if field not in SHOP_SETTING_FIELDS:
-        await state.clear()
-        return
-    value = (message.text or "").strip()
-    if field == "chat_id" and value.lower() in {"off", "выкл", "отключить"}:
-        value = ""
-    if value.lower() == "/cancel":
-        await state.clear()
-        await message.answer("Изменение отменено.", reply_markup=_shop_settings_keyboard())
-        return
-    key, prompt, is_url = SHOP_SETTING_FIELDS[field]
-    if is_url and value and not value.startswith(("https://", "http://")):
-        await message.answer("Нужна полная ссылка, начинающаяся с https:// или http://. Попробуйте ещё раз.")
-        return
-    if field in {"channel_id", "chat_id"} and value and not (value.startswith("@") or value.lstrip("-").isdigit()):
-        await message.answer("Укажите @username или числовой Telegram ID (например, -1001234567890).")
-        return
-    await set_shop_setting(session, key, value)
-    await state.clear()
-    await message.answer("✅ Настройка сохранена.", reply_markup=_shop_settings_keyboard())
-
 
 def _partner_api_keyboard(api_docs_url: str | None = None):
     kb = InlineKeyboardBuilder()
@@ -276,7 +185,7 @@ def _partner_api_keyboard(api_docs_url: str | None = None):
     if api_docs_url:
         kb.button(text="🌐 Открыть Swagger / проверить API", url=api_docs_url)
     kb.button(text="🔑 Получить API-ключи", callback_data="partner:keys")
-    kb.button(text="🏠 Главное меню", callback_data="menu:home")
+    kb.button(text="↩️ Назад в профиль", callback_data="profile:home")
     kb.adjust(1)
     return kb.as_markup()
 

@@ -1,4 +1,4 @@
-﻿import asyncio
+import asyncio
 from sqlalchemy import text
 from services.partner_order_worker import SessionLocal
 

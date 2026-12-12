@@ -1,6 +1,5 @@
 import logging
 import math
-import re
 
 from aiogram import Router, F
 from aiogram.filters import Command
@@ -19,15 +18,26 @@ from bot.keyboards.payments import (
     sbp_amount_keyboard, sbp_confirm_keyboard, platega_topup_amount_keyboard,
 )
 from config.settings import settings
+from utils.ttl import TTLSet
+from utils.validators import parse_amount
 from bot.keyboards.profile import profile_keyboard
 from bot.utils.section_media import send_section
 
 router = Router()
 log = logging.getLogger(__name__)
 
-_PENDING_TOPUP: set[int] = set()
-_PENDING_SBP: set[int] = set()
-_PENDING_PLATEGA_TOPUP: set[int] = set()
+# "Waiting for the user to type an amount" flags. They expire by themselves, so a user who
+# walked away is never stuck with the bot swallowing their next message.
+_PENDING_TOPUP = TTLSet()
+_PENDING_SBP = TTLSet()
+_PENDING_PLATEGA_TOPUP = TTLSet()
+
+
+def clear_pending_input(telegram_id: int) -> None:
+    _PENDING_TOPUP.discard(telegram_id)
+    _PENDING_SBP.discard(telegram_id)
+    _PENDING_PLATEGA_TOPUP.discard(telegram_id)
+    _PENDING_CRYPTO.pop(telegram_id, None)
 MIN_TOPUP_AMOUNT = 10
 MAX_TOPUP_AMOUNT = 10000
 RUB_PER_STAR = 0.95
@@ -299,12 +309,10 @@ async def receive_platega_topup_amount(message: Message, session):
     telegram_id = message.from_user.id if message.from_user else None
     if telegram_id is None or telegram_id not in _PENDING_PLATEGA_TOPUP:
         raise SkipHandler
-    raw = (message.text or "").strip().lower().replace("₽", "").replace("руб.", "").replace("руб", "")
-    raw = re.sub(r"[\s,]", "", raw)
-    if not raw.isdigit():
+    amount = parse_amount(message.text)
+    if amount is None:
         await message.answer("Введите целую сумму в рублях, например 750.")
         return
-    amount = int(raw)
     if not MIN_TOPUP_AMOUNT <= amount <= MAX_TOPUP_AMOUNT:
         await message.answer(f"Сумма должна быть от {MIN_TOPUP_AMOUNT} до {MAX_TOPUP_AMOUNT} ₽.")
         return
@@ -368,14 +376,11 @@ async def receive_sbp_amount(message: Message):
     if telegram_id is None or telegram_id not in _PENDING_SBP:
         raise SkipHandler
 
-    raw = (message.text or "").strip().lower()
-    raw = raw.replace("₽", "").replace("руб.", "").replace("руб", "")
-    raw = re.sub(r"[\\s,]", "", raw)
-    if not raw.isdigit():
+    amount = parse_amount(message.text)
+    if amount is None:
         await message.answer("Введите сумму целым числом в рублях, например <code>750</code>.")
         return
 
-    amount = int(raw)
     if not MIN_TOPUP_AMOUNT <= amount <= MAX_TOPUP_AMOUNT:
         await message.answer(
             f"❗ Сумма должна быть от <b>{MIN_TOPUP_AMOUNT} ₽</b> до "
@@ -399,13 +404,11 @@ async def receive_topup_amount(message: Message, session):
     if telegram_id is None or telegram_id not in _PENDING_TOPUP:
         raise SkipHandler
 
-    raw = (message.text or "").strip().lower().replace("₽", "").replace("руб.", "").replace("руб", "")
-    raw = re.sub(r"[\\s,]", "", raw)
-    if not raw.isdigit():
+    amount = parse_amount(message.text)
+    if amount is None:
         await message.answer("Введите целое число в рублях, например 100.")
         return
 
-    amount = int(raw)
     if amount < MIN_TOPUP_AMOUNT:
         await message.answer(f"Минимальная сумма — {MIN_TOPUP_AMOUNT} ₽. Введите другую сумму.")
         return
@@ -414,7 +417,7 @@ async def receive_topup_amount(message: Message, session):
     await _create_stars_invoice(message, session, telegram_id, amount)
 
 
-@router.pre_checkout_query()
+@router.pre_checkout_query(F.invoice_payload.startswith("stars-topup-"))
 async def confirm_stars_pre_checkout(query: PreCheckoutQuery, session):
     payment = await session.scalar(
         select(Payment).where(Payment.payload == query.invoice_payload).with_for_update()
@@ -436,7 +439,7 @@ async def confirm_stars_pre_checkout(query: PreCheckoutQuery, session):
     await query.answer(ok=True)
 
 
-@router.message(F.successful_payment)
+@router.message(F.successful_payment.invoice_payload.startswith("stars-topup-"))
 async def receive_successful_stars_payment(message: Message, session):
     successful = message.successful_payment
     payment = await session.scalar(
@@ -497,7 +500,7 @@ async def back_to_profile(callback: CallbackQuery, session):
             "profile.png",
             f"👤 <b>Профиль</b>\n\nID: <code>{user.telegram_id}</code>\n"
             f"Баланс: <b>{user.balance:.2f} ₽</b>\nПокупок: {user.purchase_count}",
-            reply_markup=profile_keyboard(callback.from_user.id in settings.admins),
+            reply_markup=await profile_keyboard(session),
         )
     await callback.answer()
 
@@ -694,54 +697,24 @@ async def check_crypto_topup(callback: CallbackQuery, session):
         # attributes on rollback; accessing them afterwards can raise
         # MissingGreenlet with AsyncSession.
         platega_external_id = str(payment.external_id)
-        platega_payload = payment.payload
         platega_payment_id = payment.id
 
         try:
             from payments.providers.platega import PlategaClient
-            from services.payment_service import process_platega_callback
+            from services.payment_service import apply_platega_state, PLATEGA_FINAL_FAIL
 
             state = await PlategaClient().get_transaction(platega_external_id)
-            status = str(state.get("status") or state.get("state") or "").upper()
-
+            # End the handler's transaction before the processor opens its own session.
+            await session.rollback()
+            status = await apply_platega_state(state, platega_external_id, callback.bot)
             if status == "CONFIRMED":
-                details = (
-                    state.get("paymentDetails")
-                    or state.get("payment_details")
-                    or {}
-                )
-                transaction_id = str(
-                    state.get("transactionId")
-                    or state.get("transaction_id")
-                    or state.get("id")
-                    or platega_external_id
-                )
-                callback_data = {
-                    "id": transaction_id,
-                    "status": status,
-                    "payload": state.get("payload") or platega_payload,
-                }
-
-                amount = details.get("amount", state.get("amount"))
-                currency = details.get("currency", state.get("currency"))
-                if amount not in (None, ""):
-                    callback_data["amount"] = amount
-                if currency not in (None, ""):
-                    callback_data["currency"] = currency
-
-                # End the handler's transaction before the callback processor
-                # opens its own independent SessionLocal transaction.
-                await session.rollback()
-                await process_platega_callback(callback_data, callback.bot)
-                await callback.answer(
-                    "Оплата подтверждена, баланс пополнен.",
-                    show_alert=True,
-                )
+                await callback.answer("✅ Оплата подтверждена, баланс пополнен.", show_alert=True)
+            elif status in PLATEGA_FINAL_FAIL:
+                await callback.answer("Платёж отменён. Создайте новый счёт.", show_alert=True)
             else:
                 await callback.answer(
-                    f"Статус платежа: {status or 'неизвестен'}",
-                    show_alert=True,
-                )
+                    "⏳ Платёж пока не поступил. Если вы уже оплатили — подождите минуту, "
+                    "баланс пополнится автоматически.", show_alert=True)
         except Exception:
             log.exception(
                 "Platega top-up status check failed: payment_id=%s",

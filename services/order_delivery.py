@@ -1,15 +1,16 @@
 from datetime import datetime
+from html import escape
+
 from aiogram.types import InlineKeyboardMarkup, BufferedInputFile
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from sqlalchemy import select
 
-from config.settings import settings
+from services.shop_settings import get_shop_setting
 from database.engine import SessionLocal
 from database.models.order import Order
 from database.models.product import Product
 from database.models.digital_key import DigitalKey
 from database.models.user import User
-from services.shop_settings import get_shop_setting
 
 
 def _is_url(value: str) -> bool:
@@ -28,7 +29,7 @@ def _receipt_text(order, product):
     return (
         f"🧾 <b>Заказ #{order.id}</b>\n"
         f"━━━━━━━━━━━━━━━━━━\n"
-        f"📦 <b>Товар:</b> {product.name}\n"
+        f"📦 <b>Товар:</b> {escape(product.name)}\n"
         f"🔢 <b>Количество:</b> {order.quantity or 1}\n"
         f"💰 <b>Сумма:</b> {order.price:.2f} ₽\n"
         f"📊 <b>Статус:</b> ✅ Выполнен\n"
@@ -36,7 +37,7 @@ def _receipt_text(order, product):
     )
 
 
-def _delivery_keyboard(order_id: int, delivery: str, support_url: str) -> InlineKeyboardMarkup:
+def _delivery_keyboard(order_id: int, delivery: str, support_url: str = "") -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if _is_url(delivery):
         kb.button(text="🌐 Открыть активацию", url=delivery)
@@ -44,7 +45,8 @@ def _delivery_keyboard(order_id: int, delivery: str, support_url: str) -> Inline
         kb.button(text="🌐 Открыть активацию", callback_data=f"order:activate:{order_id}")
     kb.button(text="📋 Скопировать код / данные", callback_data=f"order:copy:{order_id}")
     kb.button(text="📄 Скачать TXT", callback_data=f"order:txt:{order_id}")
-    kb.button(text=f"🆘 Помощь по заказу #{order_id}", url=support_url)
+    if support_url:
+        kb.button(text=f"🆘 Помощь по заказу #{order_id}", url=support_url)
     kb.adjust(1)
     return kb.as_markup()
 
@@ -79,7 +81,7 @@ async def send_order_delivery(bot, order_id: int):
             )
         else:
             delivery_text = intro + (delivery if is_link else f"<code>{escape(delivery)}</code>")
-        support_url = await get_shop_setting(session, "shop_support_url")
+        support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
         keyboard = _delivery_keyboard(order.id, delivery, support_url)
         telegram_id = user.telegram_id
 
@@ -103,12 +105,29 @@ async def send_order_txt(bot, order_id: int, telegram_id: int):
         keys = (await session.scalars(select(DigitalKey).where(DigitalKey.order_id == order.id).order_by(DigitalKey.id))).all()
         if not keys or any(not key.code for key in keys):
             return False
+        quantity = order.quantity or 1
+        unit_price = order.price / quantity
+        price_text = f"{unit_price:,.2f}".replace(",", " ")
+        total_text = f"{order.price:,.2f}".replace(",", " ")
+        stock_value = product.supplier_stock if product.supplier_stock is not None else "уточняется"
+        description = product.description or "не указано"
+        # Подставляем переменные в TXT так же, как в карточке товара.
+        replacements = {
+            "{{price}}": price_text,
+            "{{price_rub}}": price_text,
+            "{{currency}}": "RUB",
+            "{{stock}}": str(stock_value),
+            "{{total}}": total_text,
+        }
+        for placeholder, value in replacements.items():
+            description = description.replace(placeholder, value)
+
         content = (
             f"Заказ #{order.id}\n"
             f"Товар: {product.name}\n"
-            f"Описание: {product.description or 'не указано'}\n"
-            f"Количество: {order.quantity or 1}\n"
-            f"Сумма: {order.price:.2f} RUB\n"
+            f"Описание: {description}\n"
+            f"Количество: {quantity}\n"
+            f"Сумма: {total_text} RUB\n"
             f"Статус: Выполнен\n"
             f"Дата: {_date_text(order.created_at)}\n\n"
             f"Коды / ссылки активации:\n" + "\n".join(key.code for key in keys) + "\n"

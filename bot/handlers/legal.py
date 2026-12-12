@@ -1,9 +1,10 @@
 from aiogram import Router, F
 from aiogram.types import CallbackQuery
-from services.shop_settings import get_shop_setting
 from aiogram.utils.keyboard import InlineKeyboardBuilder
+from services.shop_settings import get_shop_setting, support_username
 
 router = Router()
+
 
 PRIVACY_TEXT = """🔐 <b>ПОЛИТИКА КОНФИДЕНЦИАЛЬНОСТИ BDAKA STORE</b>
 
@@ -29,7 +30,7 @@ PRIVACY_TEXT = """🔐 <b>ПОЛИТИКА КОНФИДЕНЦИАЛЬНОСТИ 
 Пользователь может обратиться за уточнением или удалением данных, если их дальнейшее хранение не требуется по закону или для исполнения обязательств магазина. Для этого необходимо написать в поддержку.
 
 <b>7. Контакты</b>
-По вопросам обработки данных воспользуйтесь актуальной кнопкой «Поддержка» в разделе «Полезные ссылки».
+По вопросам обработки данных: {{SUPPORT_LINK}}.
 
 Дата публикации: 24 ноября 2026 года."""
 
@@ -57,14 +58,15 @@ AGREEMENT_TEXT = """📄 <b>ПОЛЬЗОВАТЕЛЬСКОЕ СОГЛАШЕНИ�
 Магазин принимает разумные меры для стабильной работы бота, но не гарантирует отсутствие временных сбоев Telegram, платёжных систем или поставщиков. Актуальная редакция Соглашения доступна в разделе «Полезные ссылки». Магазин может обновлять условия; новая редакция применяется с момента её публикации и не отменяет обязательства, возникшие ранее.
 
 <b>8. Поддержка</b>
-По вопросам заказов и условий работы магазина воспользуйтесь актуальной кнопкой «Поддержка» в разделе «Полезные ссылки».
+По вопросам заказов и условий работы магазина: {{SUPPORT_LINK}}.
 
 Дата публикации: 24 ноября 2026 года."""
 
 
-def legal_keyboard(support_url: str):
+def legal_keyboard(support_url: str = ""):
     kb = InlineKeyboardBuilder()
-    kb.button(text="🎧 Поддержка", url=support_url)
+    if support_url:
+        kb.button(text="🎧 Поддержка", url=support_url)
     kb.button(text="↩️ Полезные ссылки", callback_data="links:home")
     kb.button(text="🏠 Главное меню", callback_data="menu:home")
     kb.adjust(1)
@@ -73,13 +75,17 @@ def legal_keyboard(support_url: str):
 
 @router.callback_query(F.data == "legal:privacy")
 async def show_privacy(callback: CallbackQuery, session):
-    support_url = await get_shop_setting(session, "shop_support_url")
-    await callback.message.answer(PRIVACY_TEXT, reply_markup=legal_keyboard(support_url), disable_web_page_preview=True)
+    support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
+    support_name = support_username(support_url) if support_url else "поддержка не настроена"
+    document = PRIVACY_TEXT.replace("{{SUPPORT_LINK}}", f'<a href="{support_url}">{support_name}</a>' if support_url else "поддержка не настроена")
+    await callback.message.answer(document, reply_markup=legal_keyboard(support_url), disable_web_page_preview=True)
     await callback.answer()
 
 
 @router.callback_query(F.data == "legal:agreement")
 async def show_agreement(callback: CallbackQuery, session):
-    support_url = await get_shop_setting(session, "shop_support_url")
-    await callback.message.answer(AGREEMENT_TEXT, reply_markup=legal_keyboard(support_url), disable_web_page_preview=True)
+    support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
+    support_name = support_username(support_url) if support_url else "поддержка не настроена"
+    document = AGREEMENT_TEXT.replace("{{SUPPORT_LINK}}", f'<a href="{support_url}">{support_name}</a>' if support_url else "поддержка не настроена")
+    await callback.message.answer(document, reply_markup=legal_keyboard(support_url), disable_web_page_preview=True)
     await callback.answer()

@@ -6,6 +6,9 @@ class PlategaError(RuntimeError):
     pass
 
 
+OFFICIAL_BASE_URL = "https://app.platega.io"
+
+
 class PlategaClient:
     def __init__(self):
         self.base_url = settings.platega_base_url.rstrip("/")
@@ -48,9 +51,25 @@ class PlategaClient:
         return {"external_id": str(transaction_id), "url": str(redirect_url), "raw": data}
 
     async def get_transaction(self, external_id: str):
+        """GET /transaction/{id}. Falls back to the official host if the configured one has no such route."""
+        hosts = [self.base_url]
+        if self.base_url != OFFICIAL_BASE_URL:
+            hosts.append(OFFICIAL_BASE_URL)
+        last_error = "no request made"
         async with httpx.AsyncClient(timeout=20.0) as client:
-            response = await client.get(
-                f"{self.base_url}/transaction/{external_id}", headers=self._headers()
-            )
-        response.raise_for_status()
-        return response.json()
+            for host in hosts:
+                try:
+                    response = await client.get(f"{host}/transaction/{external_id}", headers=self._headers())
+                except httpx.HTTPError as exc:
+                    last_error = f"{host}: network error {exc!r}"
+                    continue
+                if response.is_success:
+                    try:
+                        return response.json()
+                    except ValueError:
+                        last_error = f"{host}: non-JSON answer {response.text[:200]!r}"
+                        continue
+                last_error = f"{host}: HTTP {response.status_code} {response.text[:200]!r}"
+                if response.status_code in (401, 403):
+                    break  # wrong credentials: another host will not help
+        raise PlategaError(f"Platega status request failed: {last_error}")

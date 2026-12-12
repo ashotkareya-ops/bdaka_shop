@@ -17,10 +17,11 @@ class Product(Base):
     supplier_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
     supplier_product_id: Mapped[int | None] = mapped_column(nullable=True)
     supplier_cost: Mapped[float | None] = mapped_column(Float, nullable=True)  # supplier retail catalog price (not wholesale)
-    markup_percent: Mapped[float] = mapped_column(Float, default=30.0, nullable=False)
+    markup_percent: Mapped[float] = mapped_column(Float, default=0.0, nullable=False)
+    # When set, this retail price is controlled by the admin and supplier sync must not overwrite it.
+    manual_price: Mapped[float | None] = mapped_column(Float, nullable=True, default=None)
     supplier_stock: Mapped[int | None] = mapped_column(Integer, nullable=True)
     supplier_available: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
-    supplier_missing: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     supplier_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     category = relationship("Category", back_populates="products")

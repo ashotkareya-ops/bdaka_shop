@@ -74,12 +74,33 @@ async def _finish_job(job_id: int, order_id: int, error: str | None = None):
         log.info("Partner job %s for order %s -> %s", job_id, order_id, job_status)
 
 
-async def partner_order_worker(bot, poll_interval: float = 2.0):
+async def _jobs_table_exists() -> bool:
+    async with SessionLocal() as session:
+        return bool(await session.scalar(text("SELECT to_regclass('public.partner_order_jobs')")))
+
+
+async def partner_order_worker(bot, poll_interval: float | None = None):
     """Run inside the existing Telegram bot process; never retries uncertain purchases."""
+    from config.settings import settings
+    poll_interval = poll_interval or settings.partner_worker_poll_interval
+    # The jobs table belongs to the separate BDAKA STORE API project. Without it the
+    # worker would raise an error every cycle and keep the database awake for nothing.
+    while True:
+        try:
+            if await _jobs_table_exists():
+                break
+            log.warning("partner_order_jobs table not found; partner worker is idle (rechecking in 5 min)")
+        except asyncio.CancelledError:
+            raise
+        except Exception:
+            log.exception("Could not check partner_order_jobs table")
+        await asyncio.sleep(300)
     log.info("Partner order worker started")
+    failures = 0
     while True:
         try:
             job = await _claim_job()
+            failures = 0
             if not job:
                 await asyncio.sleep(poll_interval)
                 continue
@@ -101,5 +122,6 @@ async def partner_order_worker(bot, poll_interval: float = 2.0):
         except asyncio.CancelledError:
             raise
         except Exception:
+            failures += 1
             log.exception("Partner order worker cycle failed")
-            await asyncio.sleep(poll_interval)
+            await asyncio.sleep(min(60.0, poll_interval * (2 ** min(failures, 5))))

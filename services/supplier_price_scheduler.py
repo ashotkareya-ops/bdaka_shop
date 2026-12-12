@@ -17,13 +17,11 @@ async def supplier_price_sync_loop():
                 async with SessionLocal() as session:
                     result = await sync_sandromania_catalog(session)
                 log.info(
-                    "Scheduled Sandromania sync completed: received=%s updated=%s created=%s skipped=%s deactivated=%s cleanup_skipped=%s",
+                    "Scheduled Sandromania sync completed: received=%s updated=%s created=%s skipped=%s",
                     result.get("received", 0),
                     result.get("updated", 0),
                     result.get("created", 0),
                     result.get("skipped", 0),
-                    result.get("deactivated", 0),
-                    result.get("cleanup_skipped", False),
                 )
             except asyncio.CancelledError:
                 raise

@@ -2,15 +2,22 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config.settings import settings
 
 
-def payment_method_keyboard(product_id: int, quantity: int = 1):
+def payment_method_keyboard(product_id: int, quantity: int = 1, balance: float | None = None,
+                            total: float | None = None):
     kb = InlineKeyboardBuilder()
-    kb.button(text="⭐ Оплатить Telegram Stars", callback_data=f"buy:stars:{product_id}:{quantity}")
-    kb.button(text="🏦 Оплатить через СБП", callback_data=f"buy:platega:{product_id}:{quantity}")
+    if settings.platega_enabled:
+        kb.button(text="💳 Банковская карта / СБП", callback_data=f"buy:platega:{product_id}:{quantity}")
+    kb.button(text="⭐ Telegram Stars", callback_data=f"buy:stars:{product_id}:{quantity}")
     if settings.crypto_pay_enabled:
-        kb.button(text="🪙 Оплатить криптой (Crypto Bot)", callback_data=f"buy:crypto:{product_id}:{quantity}")
-    kb.button(text="💰 Оплатить с баланса", callback_data=f"buy:balance:{product_id}:{quantity}")
+        kb.button(text="🪙 Криптовалюта (Crypto Bot)", callback_data=f"buy:crypto:{product_id}:{quantity}")
+    if balance is not None and total is not None and balance + 1e-9 < total:
+        kb.button(text=f"💰 С баланса — не хватает {total - balance:.0f} ₽ · Пополнить",
+                  callback_data="balance:topup")
+    else:
+        label = f"💰 С баланса ({balance:.0f} ₽)" if balance is not None else "💰 С баланса"
+        kb.button(text=label, callback_data=f"buy:balance:{product_id}:{quantity}")
     kb.button(text="⬅️ Назад к товару", callback_data=f"product:{product_id}")
-    kb.button(text="🏠 Вернуться в главное меню", callback_data="menu:home")
+    kb.button(text="🏠 Главное меню", callback_data="menu:home")
     kb.adjust(1)
     return kb.as_markup()
 

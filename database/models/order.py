@@ -1,12 +1,12 @@
 from datetime import datetime
-from sqlalchemy import Float, ForeignKey, String, DateTime, Integer, Integer, Integer
+from sqlalchemy import Float, ForeignKey, String, DateTime, Integer
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database.base import Base
 
 class Order(Base):
     __tablename__ = "orders"
     id: Mapped[int] = mapped_column(primary_key=True)
-    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"))
+    user_id: Mapped[int] = mapped_column(ForeignKey("users.id"), index=True)
     product_id: Mapped[int] = mapped_column(ForeignKey("products.id"))
     price: Mapped[float] = mapped_column(Float)  # total order amount
     quantity: Mapped[int] = mapped_column(Integer, default=1, nullable=False)

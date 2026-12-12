@@ -2,7 +2,8 @@ import logging
 from aiohttp import web
 from config.settings import settings
 from services.payment_service import (
-    verify_callback_headers, process_platega_callback, process_cryptobot_invoice, notify_admins,
+    verify_callback_headers, process_platega_callback, process_cryptobot_invoice,
+    UnknownTransaction,
 )
 from payments.providers.cryptobot import verify_webhook_signature
 
@@ -14,36 +15,30 @@ def create_payment_app(bot):
 
     async def platega_webhook(request: web.Request):
         if not verify_callback_headers(request.headers):
-            log.warning(
-                "Platega callback rejected: check X-MerchantId / X-Secret against "
-                "PLATEGA_MERCHANT_ID / PLATEGA_SECRET"
-            )
             raise web.HTTPUnauthorized(text="Unauthorized")
         try:
             data = await request.json()
-        except (ValueError, UnicodeDecodeError):
-            raise web.HTTPBadRequest(text="Invalid JSON")
-        if not isinstance(data, dict):
-            raise web.HTTPBadRequest(text="Invalid callback")
+        except ValueError:
+            # Platega probes the URL when it is saved in the dashboard: answer 200.
+            log.info("Platega webhook: empty/non-JSON request (reachability probe)")
+            return web.Response(status=200)
+        if not isinstance(data, dict) or not (
+            data.get("id") or data.get("transactionId") or data.get("transaction_id")
+        ):
+            log.info("Platega webhook: request without transaction id ignored")
+            return web.Response(status=200)
         try:
             await process_platega_callback(data, bot)
+        except UnknownTransaction as exc:
+            # Not our transaction (e.g. same merchant used by another project): stop retries.
+            log.warning("Ignored Platega callback: %s (%s)", exc, data.get("id"))
         except ValueError as exc:
-            log.warning("Rejected Platega callback (id=%s status=%s): %s",
-                        data.get("id") or data.get("transactionId"), data.get("status"), exc)
-            if str(data.get("status") or "").upper() == "CONFIRMED":
-                await notify_admins(
-                    bot,
-                    f"⚠️ Platega подтвердила платёж {data.get('id') or data.get('transactionId')}, "
-                    f"но callback отклонён: {exc}. Проверьте платёж и заказ вручную.",
-                )
+            log.warning("Rejected Platega callback: %s", exc)
             raise web.HTTPBadRequest(text="Invalid callback")
         except Exception:
             log.exception("Platega callback processing failed")
             raise web.HTTPInternalServerError(text="Processing failed")
         return web.Response(status=200)
-
-    async def platega_webhook_probe(request: web.Request):
-        return web.json_response({"status": "ok", "endpoint": "platega-webhook", "method": "POST only"})
 
     async def cryptobot_webhook(request: web.Request):
         raw = await request.read()
@@ -65,7 +60,6 @@ def create_payment_app(bot):
         return web.Response(status=200)
 
     app.router.add_post(settings.platega_webhook_path, platega_webhook)
-    app.router.add_get(settings.platega_webhook_path, platega_webhook_probe)
     if settings.crypto_pay_enabled:
         app.router.add_post(settings.crypto_pay_webhook_path, cryptobot_webhook)
     app.router.add_get("/health", lambda request: web.json_response({"status": "ok"}))

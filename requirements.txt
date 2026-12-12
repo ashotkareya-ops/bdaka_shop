@@ -10,3 +10,8 @@ greenlet>=3.1
 aiohttp>=3.10,<4.0
 filelock>=3.15,<4
 cryptography>=43,<46
+
+# tests
+pytest>=8
+pytest-asyncio>=0.23
+aiosqlite>=0.20

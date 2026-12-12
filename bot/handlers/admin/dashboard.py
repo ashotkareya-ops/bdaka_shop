@@ -10,7 +10,6 @@ import logging
 from decimal import Decimal, InvalidOperation
 from html import escape
 from config.settings import settings
-from config.constants import OrderStatus
 from database.models.order import Order
 from database.models.category import Category
 from database.models.product import Product
@@ -19,12 +18,17 @@ from database.models.user import User
 from database.models.transaction import Transaction
 from database.models.payment import Payment
 from bot.keyboards.admin import admin_keyboard
+from services.shop_settings import get_shop_setting, set_shop_setting, normalize_telegram_url
 
 router = Router()
 
 
 class MarkupStates(StatesGroup):
     waiting_for_custom_markup = State()
+
+
+class ProductPriceStates(StatesGroup):
+    waiting_for_price = State()
 
 
 class ExchangeRateStates(StatesGroup):
@@ -35,10 +39,95 @@ class DescriptionStates(StatesGroup):
     waiting_for_description = State()
 
 
+class ProfileLinkStates(StatesGroup):
+    waiting_for_url = State()
+
+
 class CategoryStates(StatesGroup):
     waiting_for_new_name = State()
     waiting_for_rename = State()
 log = logging.getLogger(__name__)
+
+PROFILE_LINKS = {
+    "reviews": ("shop_reviews_url", "⭐ Отзывы и логи"),
+    "news": ("shop_news_url", "📢 Новости магазина"),
+    "chat": ("shop_chat_url", "💬 Чат магазина"),
+    "support": ("shop_support_url", "🎧 Поддержка"),
+}
+
+def _profile_links_keyboard():
+    kb = InlineKeyboardBuilder()
+    for key, (_, title) in PROFILE_LINKS.items():
+        kb.button(text=f"✏️ {title}", callback_data=f"admin:profile_link:edit:{key}")
+    kb.button(text="⬅️ В меню администратора", callback_data="admin:home")
+    kb.adjust(1)
+    return kb.as_markup()
+
+
+async def _show_profile_links(target, session, edit=False):
+    labels = []
+    for _, (setting_key, title) in PROFILE_LINKS.items():
+        value = (await get_shop_setting(session, setting_key) or "").strip()
+        labels.append(f"{title}: {escape(value) if value else '— отключена'}")
+    body = "🔗 <b>Ссылки профиля</b>\n\n" + "\n".join(labels) + "\n\nВыбери ссылку, которую нужно изменить. Отправь новый URL; чтобы отключить кнопку, отправь 0."
+    if edit:
+        await target.message.edit_text(body, reply_markup=_profile_links_keyboard())
+        await target.answer()
+    else:
+        await target.answer(body, reply_markup=_profile_links_keyboard())
+
+
+@router.callback_query(F.data == "admin:profile_links")
+async def admin_profile_links(callback: CallbackQuery, session):
+    if callback.from_user.id not in settings.admins:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    await _show_profile_links(callback, session, edit=True)
+
+
+@router.callback_query(F.data.startswith("admin:profile_link:edit:"))
+async def admin_profile_link_edit(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in settings.admins:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    key = callback.data.rsplit(":", 1)[-1]
+    if key not in PROFILE_LINKS:
+        await callback.answer("Неизвестная ссылка", show_alert=True)
+        return
+    await state.update_data(profile_link_key=key)
+    await state.set_state(ProfileLinkStates.waiting_for_url)
+    await callback.message.answer(f"Введи новую ссылку для {PROFILE_LINKS[key][1]}.\n\nПример: @username или https://t.me/username\nЧтобы отключить кнопку, отправь 0.\nДля отмены: /cancel")
+    await callback.answer()
+
+
+@router.message(ProfileLinkStates.waiting_for_url)
+async def admin_profile_link_save(message: Message, state: FSMContext, session):
+    if not is_admin(message):
+        return
+    raw = (message.text or "").strip()
+    data = await state.get_data()
+    key = data.get("profile_link_key")
+    if key not in PROFILE_LINKS:
+        await state.clear()
+        await message.answer("Не удалось определить ссылку. Открой настройки профиля заново.")
+        return
+    if raw.lower() == "/cancel":
+        await state.clear()
+        await message.answer("Изменение отменено.", reply_markup=admin_keyboard())
+        return
+    if raw == "0":
+        value = ""
+    else:
+        try:
+            value = normalize_telegram_url(raw)
+        except ValueError:
+            await message.answer("Укажи @username или ссылку https://t.me/username. Для отключения отправь 0.")
+            return
+    setting_key, title = PROFILE_LINKS[key]
+    await set_shop_setting(session, setting_key, value)
+    await state.clear()
+    await message.answer(f"✅ {title}: {'отключена' if not value else escape(value)}\n\nИзменение сохранено. Открой профиль заново, чтобы увидеть обновлённую кнопку.", reply_markup=_profile_links_keyboard())
+
 
 def is_admin(message):
     return message.from_user and message.from_user.id in settings.admins
@@ -558,13 +647,15 @@ def _admin_commands_text():
         "/deletecategory ID — удалить пустую категорию\n"
         "/addproduct CATEGORY_ID | НАЗВАНИЕ | ЦЕНА | ОПИСАНИЕ — создать товар\n"
         "/products — список товаров и ID\n"
-        "/setprice PRODUCT_ID ЦЕНА — изменить розничную цену\n"
+        "/setprice PRODUCT_ID ЦЕНА — установить индивидуальную розничную цену\n"
+        "/stuck — оплаченные заказы, которые не выданы\n"
+        "/checkpay ORDER_ID — перепроверить оплату заказа в Platega/Crypto Pay\n"
+        "/resend ORDER_ID — повторно отправить покупателю данные заказа\n"
         "/setmarkup ПРОЦЕНТ — изменить наценку поставщика\n"
         "/setdescription PRODUCT_ID — изменить описание\n"
         "/addkey PRODUCT_ID | CDK — добавить CDK\n"
         "/credit USER_ID СУММА — начислить баланс\n"
         "/orders — список заказов по страницам\n"
-        "/resend НОМЕР_ЗАКАЗА — повторно отправить товар по оплаченному заказу\n"
         "/linksupplier PRODUCT_ID SUPPLIER_ID — связать товар с поставщиком\n"
         "/supplierbalance — баланс Sandromania\n"
         "/supplierproducts — информация о каталоге поставщика\n"
@@ -604,6 +695,9 @@ async def add_category(message: Message, session):
     name = message.text.partition(" ")[2].strip()
     if not name:
         await message.answer("Формат: /addcategory ChatGPT")
+        return
+    if await session.scalar(select(Category).where(func.lower(Category.name) == name.lower())):
+        await message.answer(f"Категория «{name}» уже существует.")
         return
     session.add(Category(name=name))
     await session.commit()
@@ -825,50 +919,6 @@ async def orders(message: Message, session):
     await message.answer(text, reply_markup=keyboard, disable_web_page_preview=True)
 
 
-@router.message(Command("resend"))
-async def resend_order(message: Message, session):
-    """Re-send goods for an already paid order (complete it first if still PAID)."""
-    if not is_admin(message):
-        return
-    parts = (message.text or "").split()
-    if len(parts) != 2 or not parts[1].isdigit():
-        await message.answer("Формат: /resend НОМЕР_ЗАКАЗА")
-        return
-    order_id = int(parts[1])
-    order = await session.get(Order, order_id)
-    if not order:
-        await message.answer(f"Заказ #{order_id} не найден.")
-        return
-    status = order.status
-    if status not in (OrderStatus.PAID.value, OrderStatus.COMPLETED.value):
-        await message.answer(
-            f"Заказ #{order_id} в статусе {status}: отправлять нечего. "
-            "Повторная отправка работает только для оплаченных заказов (PAID/COMPLETED)."
-        )
-        return
-    from services.order_delivery import send_order_delivery
-    from services.payment_service import fulfill_paid_order
-    try:
-        if status == OrderStatus.PAID.value:
-            await fulfill_paid_order(order_id, message.bot)
-            await session.refresh(order)
-            if order.status != OrderStatus.COMPLETED.value:
-                await message.answer(
-                    f"Заказ #{order_id} пока не завершён автоматически. Проверьте его статус и поставку."
-                )
-                return
-        else:
-            sent = await send_order_delivery(message.bot, order_id)
-            if not sent:
-                await message.answer(f"У заказа #{order_id} нет данных для отправки (нет выданных ключей).")
-                return
-    except Exception as exc:
-        log.exception("Admin resend failed: order_id=%s", order_id)
-        await message.answer(f"Не удалось отправить заказ #{order_id}: {type(exc).__name__}. Подробности в логах.")
-        return
-    await message.answer(f"Готово: данные заказа #{order_id} отправлены покупателю.")
-
-
 @router.message(Command("linksupplier"))
 async def link_supplier(message: Message, session):
     if not is_admin(message): return
@@ -925,12 +975,16 @@ async def set_retail_price(message: Message, session):
         await message.answer("Товар не найден. Используй /products.")
         return
     product.price = price
+    product.manual_price = price
+    note = "\nЦена закреплена вручную и не будет изменяться при синхронизации поставщика."
+    if product.supplier_cost is not None and price < float(product.supplier_cost):
+        note += "\n⚠️ Цена ниже закупочной — вы продаёте в убыток."
     # Do not reactivate an intentionally hidden product when its price changes.
     active_label = "активен" if product.is_active else "выключен"
     await session.commit()
     await message.answer(
         f"Розничная цена товара «{product.name}» установлена: {price:.2f} ₽. "
-        f"Статус товара не изменён: {active_label}."
+        f"Статус товара не изменён: {active_label}.{note}"
     )
 
 
@@ -961,16 +1015,16 @@ async def set_markup(message: Message, session):
     changed = 0
     for product in rows:
         product.markup_percent = markup
-        product.price = round(product.supplier_cost * (1 + markup / 100), 2)
-        # Keep products visible in catalogue if already published; availability is
-        # checked separately and blocks checkout when stock is zero or unknown.
+        if product.manual_price is None:
+            product.price = round(product.supplier_cost * (1 + markup / 100), 2)
+        # Individually fixed prices remain untouched by the global markup command.
         changed += 1
     await session.commit()
     await message.answer(
         f"✅ Наценка {markup:g}% установлена.\n"
         f"Пересчитано товаров: {changed}.\n"
-        "Розничная цена теперь рассчитывается от актуальной закупочной цены. "
-        "При следующей синхронизации она обновится автоматически."
+        "Автоматические цены пересчитываются от актуальной закупочной цены. "
+        "Индивидуальные цены, установленные администратором, сохраняются без изменений."
     )
 
 @router.message(Command("syncsupplier"))
@@ -987,10 +1041,8 @@ async def sync_supplier(message: Message, session):
             f"Добавлено новых: {result['created']}\n"
             f"Обновлено: {result['updated']}\n"
             f"Пропущено из-за неполных данных: {result['skipped']}\n"
-            f"Недоступно у поставщика: {result['unavailable']}\n"
-            f"Отключено отсутствующих товаров: {result.get('deactivated', 0)}\n"
-            + ("⚠️ Очистка пропущена: каталог мог быть неполным или содержал некорректные записи.\n\n" if result.get("cleanup_skipped") else "\n")
-            + "Новые товары импортируются выключенными с ценой 0 ₽. "
+            f"Недоступно у поставщика: {result['unavailable']}\n\n"
+            "Новые товары импортируются выключенными с ценой 0 ₽. "
             "Установи розничную цену командой /setprice PRODUCT_ID ЦЕНА."
         )
     except Exception as exc:
@@ -1163,6 +1215,10 @@ def _product_management_keyboard(products):
 def _product_actions_keyboard(product):
     from aiogram.utils.keyboard import InlineKeyboardBuilder
     kb = InlineKeyboardBuilder()
+    kb.button(text="💰 Изменить цену", callback_data=f"admin:product:price:{product.id}")
+    if (product.manual_price is not None and product.supplier_name == "sandromania"
+            and product.supplier_cost is not None):
+        kb.button(text="🔄 Вернуть автоматическую цену", callback_data=f"admin:product:price:auto:{product.id}")
     if product.is_active:
         kb.button(text="⏸ Отключить из каталога", callback_data=f"admin:product:toggle:{product.id}:off")
     else:
@@ -1215,6 +1271,8 @@ async def admin_product_manage(callback: CallbackQuery, session):
         f"<b>📦 {product.name}</b>\n"
         f"ID: <code>{product.id}</code>\n"
         f"Цена: {product.price:.2f} ₽\n"
+        f"Тип цены: {'✏️ Установлена вручную' if product.manual_price is not None else '🔄 Автоматическая'}\n"
+        f"Наценка: {float(product.markup_percent or 0):g}%\n"
         f"Статус: {'🟢 Активен' if product.is_active else '⚫ Отключён'}\n"
         f"CDK-записей: {local_keys}\n"
         f"Заказов: {orders_count}\n\n"
@@ -1222,6 +1280,110 @@ async def admin_product_manage(callback: CallbackQuery, session):
         reply_markup=_product_actions_keyboard(product),
     )
     await callback.answer()
+
+
+@router.callback_query(F.data.startswith("admin:product:price:auto:"))
+async def admin_product_price_auto(callback: CallbackQuery, session):
+    if not _is_admin_callback(callback):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    try:
+        product_id = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный ID", show_alert=True)
+        return
+    product = await session.get(Product, product_id)
+    if not product:
+        await callback.answer("Товар не найден", show_alert=True)
+        return
+    if product.supplier_name != "sandromania" or product.supplier_cost is None:
+        await callback.answer("Для этого товара автоматическая цена поставщика недоступна.", show_alert=True)
+        return
+    product.manual_price = None
+    product.price = round(float(product.supplier_cost) * (1 + float(product.markup_percent or 0) / 100), 2)
+    await session.commit()
+    local_keys = await session.scalar(
+        select(func.count(DigitalKey.id)).where(DigitalKey.product_id == product_id)
+    ) or 0
+    orders_count = await session.scalar(
+        select(func.count(Order.id)).where(Order.product_id == product_id)
+    ) or 0
+    await callback.message.edit_text(
+        f"<b>📦 {escape(product.name)}</b>\\n"
+        f"ID: <code>{product.id}</code>\\n"
+        f"Цена: {product.price:.2f} ₽\\n"
+        f"Тип цены: 🔄 Автоматическая\\n"
+        f"Наценка: {float(product.markup_percent or 0):g}%\\n"
+        f"Статус: {'🟢 Активен' if product.is_active else '⚫ Отключён'}\\n"
+        f"CDK-записей: {local_keys}\\n"
+        f"Заказов: {orders_count}\\n\\nВыбери действие:",
+        reply_markup=_product_actions_keyboard(product),
+    )
+    await callback.answer("Автоматическая цена включена")
+
+
+@router.callback_query(F.data.startswith("admin:product:price:"))
+async def admin_product_price_edit(callback: CallbackQuery, state: FSMContext, session):
+    if not _is_admin_callback(callback):
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    try:
+        product_id = int(callback.data.rsplit(":", 1)[1])
+    except ValueError:
+        await callback.answer("Некорректный ID", show_alert=True)
+        return
+    product = await session.get(Product, product_id)
+    if not product:
+        await callback.answer("Товар не найден", show_alert=True)
+        return
+    await state.set_state(ProductPriceStates.waiting_for_price)
+    await state.update_data(price_product_id=product_id)
+    await callback.message.answer(
+        f"💰 Введи новую розничную цену для «{escape(product.name)}» в рублях.\n"
+        f"Текущая цена: <b>{product.price:.2f} ₽</b>.\n"
+        "Эта цена будет закреплена и не изменится при синхронизации. Для отмены — /cancel."
+    )
+    await callback.answer()
+
+
+@router.message(ProductPriceStates.waiting_for_price, Command("cancel"))
+async def cancel_product_price_edit(message: Message, state: FSMContext):
+    if not is_admin(message):
+        await state.clear()
+        return
+    await state.clear()
+    await message.answer("Изменение цены отменено.")
+
+
+@router.message(ProductPriceStates.waiting_for_price)
+async def admin_product_price_save(message: Message, state: FSMContext, session):
+    if not is_admin(message):
+        return
+    try:
+        price = float((message.text or "").strip().replace(",", "."))
+        if price <= 0:
+            raise ValueError
+    except ValueError:
+        await message.answer("Введи корректную цену больше нуля, например 199.90.")
+        return
+    data = await state.get_data()
+    product_id = data.get("price_product_id")
+    product = await session.get(Product, product_id) if product_id else None
+    if not product:
+        await state.clear()
+        await message.answer("Товар не найден. Открой управление товарами ещё раз.")
+        return
+    product.price = round(price, 2)
+    product.manual_price = round(price, 2)
+    await session.commit()
+    await state.clear()
+    warning = ""
+    if product.supplier_cost is not None and price < float(product.supplier_cost):
+        warning = "\n⚠️ Внимание: цена ниже закупочной."
+    await message.answer(
+        f"✅ Цена товара «{escape(product.name)}» установлена: <b>{product.price:.2f} ₽</b>.\n"
+        "Она закреплена вручную и не будет меняться при синхронизации." + warning
+    )
 
 
 @router.callback_query(F.data.startswith("admin:product:toggle:"))
@@ -1352,7 +1514,7 @@ async def _current_markup(session) -> float:
         .order_by(Product.id)
         .limit(1)
     )
-    return float(value if value is not None else 30.0)
+    return float(value if value is not None else 0.0)
 
 
 def _markup_preview_keyboard(markup: float):
@@ -1384,7 +1546,7 @@ async def admin_prices(callback: CallbackQuery, session):
     await callback.message.edit_text(
         "<b>💰 Управление ценами</b>\n"
         f"Текущая наценка: <b>{markup:g}%</b>\n"
-        "Изменение применяется ко всем товарам Sandromania, у которых известна закупочная цена.",
+        "Наценка применяется к товарам с автоматической ценой. Индивидуальные цены не меняются.",
         reply_markup=kb.as_markup(),
     )
     await callback.answer()
@@ -1411,13 +1573,15 @@ async def admin_markup_delta(callback: CallbackQuery, session):
     if not rows:
         await callback.answer("Нет товаров с сохранённой закупочной ценой", show_alert=True)
         return
+    automatic_rows = [p for p in rows if p.manual_price is None]
     samples = [
         f"• {p.name[:45]}: {p.supplier_cost:.2f} ₽ → {p.supplier_cost * (1 + markup / 100):.2f} ₽"
-        for p in rows[:5]
+        for p in automatic_rows[:5]
     ]
     await callback.message.edit_text(
         f"<b>Предпросмотр наценки {markup:g}%</b>\n"
-        f"Будет пересчитано товаров: <b>{len(rows)}</b>\n\n"
+        f"Будет пересчитано товаров: <b>{len(automatic_rows)}</b>\n"
+        f"Индивидуальные цены без изменений: <b>{len(rows) - len(automatic_rows)}</b>\n\n"
         + "\n".join(samples)
         + ("\n…" if len(rows) > 5 else "")
         + "\n\nПодтвердить изменение?",
@@ -1460,13 +1624,15 @@ async def admin_markup_custom_value(message: Message, state: FSMContext, session
     if not rows:
         await message.answer("Нет товаров с сохранённой закупочной ценой. Сначала выполни синхронизацию поставщика.")
         return
+    automatic_rows = [p for p in rows if p.manual_price is None]
     samples = [
         f"• {p.name[:45]}: {p.supplier_cost:.2f} ₽ → {p.supplier_cost * (1 + markup / 100):.2f} ₽"
-        for p in rows[:5]
+        for p in automatic_rows[:5]
     ]
     await message.answer(
         f"<b>Предпросмотр наценки {markup:g}%</b>\n"
-        f"Будет пересчитано товаров: <b>{len(rows)}</b>\n\n"
+        f"Будет пересчитано товаров: <b>{len(automatic_rows)}</b>\n"
+        f"Индивидуальные цены без изменений: <b>{len(rows) - len(automatic_rows)}</b>\n\n"
         + "\n".join(samples)
         + ("\n…" if len(rows) > 5 else "")
         + "\n\nПодтвердить изменение?",
@@ -1493,13 +1659,17 @@ async def admin_markup_apply(callback: CallbackQuery, session):
             Product.supplier_cost.is_not(None),
         )
     )).all()
+    changed = 0
     for product in rows:
         product.markup_percent = markup
-        product.price = round(float(product.supplier_cost) * (1 + markup / 100), 2)
+        if product.manual_price is None:
+            product.price = round(float(product.supplier_cost) * (1 + markup / 100), 2)
+            changed += 1
     await session.commit()
     await callback.message.edit_text(
         f"✅ Наценка <b>{markup:g}%</b> установлена.\n"
-        f"Пересчитано товаров: <b>{len(rows)}</b>.",
+        f"Пересчитано товаров: <b>{changed}</b>.\n"
+        f"Индивидуальные цены сохранены: <b>{len(rows) - changed}</b>.",
         reply_markup=admin_keyboard(),
     )
     await callback.answer("Цены обновлены")
@@ -1521,9 +1691,7 @@ async def admin_sync_callback(callback: CallbackQuery, session):
             f"Добавлено: {result['created']}\n"
             f"Обновлено: {result['updated']}\n"
             f"Пропущено: {result['skipped']}\n"
-            f"Недоступно: {result['unavailable']}\n"
-            f"Отключено отсутствующих товаров: {result.get('deactivated', 0)}"
-            + ("\n⚠️ Автоочистка пропущена: каталог мог быть неполным." if result.get("cleanup_skipped") else "")
+            f"Недоступно: {result['unavailable']}"
         )
     except Exception as exc:
         await session.rollback()
