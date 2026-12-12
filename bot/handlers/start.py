@@ -21,15 +21,17 @@ PROJECT_ROOT = Path(__file__).resolve().parents[2]
 SUBSCRIPTION_BANNER = PROJECT_ROOT / "assets" / "banners" / "subscription.png"
 
 
-async def subscription_keyboard(session, start_payload: str | None = None):
+async def subscription_keyboard(session, missing: list[str] | None = None, start_payload: str | None = None):
     kb = InlineKeyboardBuilder()
-    for title, _, url in await required_targets(session):
-        if url:
+    missing_set = set(missing or [])
+    targets = await required_targets(session)
+    for title, _, url in targets:
+        if url and (not missing_set or title in missing_set):
             kb.button(text=f"Подписаться: {title}", url=url)
     callback_data = "subscription:check"
     if start_payload and start_payload.startswith("ref_"):
         callback_data = f"subscription:check:{start_payload}"
-    kb.button(text="🔄 Проверить подписки", callback_data=callback_data)
+    kb.button(text="🔄 Проверить подписку", callback_data=callback_data)
     kb.adjust(1)
     return kb.as_markup()
 
@@ -41,25 +43,31 @@ async def check_subscription(bot, session, user_id: int):
 async def show_subscription_required(target, session, start_payload: str | None = None,
                                      api_error: bool = False, unconfigured: bool = False,
                                      missing: list[str] | None = None):
-    if unconfigured:
-        text = ("⚠️ Обязательные подписки ещё не настроены администратором. "
-                "Пожалуйста, попробуйте позже.")
-    elif api_error:
-        text = ("⚠️ Сейчас не удалось проверить подписки Telegram. Попробуйте ещё раз позже. "
-                "Если ошибка повторяется, сообщите администратору магазина.")
-    else:
-        missing_text = " и ".join(missing or [])
-        text = (
-            "👋 Добро пожаловать в <b>BDAKA SHOP</b>!\n\n"
-            "Чтобы пользоваться ботом, необходимо подписаться на канал новостей и вступить в чат магазина.\n\n"
-            f"Не выполнено: {missing_text or 'обязательные подписки'}.\n"
-            "После подписки нажмите «Проверить подписки» ниже."
-        )
-    markup = await subscription_keyboard(session, start_payload)
+    text = (
+        "👋 Добро пожаловать в <b>BDAKA SHOP</b>!\n\n"
+        "Чтобы пользоваться ботом, подпишитесь на новости магазина и вступите в чат магазина."
+    )
+    markup = await subscription_keyboard(session, missing, start_payload)
     if SUBSCRIPTION_BANNER.is_file():
         await target.answer_photo(photo=FSInputFile(SUBSCRIPTION_BANNER), caption=text, reply_markup=markup)
     else:
         await target.answer(text, reply_markup=markup, disable_web_page_preview=True)
+
+
+async def update_subscription_required(message, session, missing: list[str], start_payload: str | None = None):
+    """Refresh the existing gate message, showing only links the user still needs."""
+    text = (
+        "👋 Добро пожаловать в <b>BDAKA SHOP</b>!\n\n"
+        "Чтобы пользоваться ботом, подпишитесь на новости магазина и вступите в чат магазина."
+    )
+    markup = await subscription_keyboard(session, missing, start_payload)
+    try:
+        if getattr(message, "photo", None):
+            await message.edit_caption(caption=text, reply_markup=markup)
+        else:
+            await message.edit_text(text, reply_markup=markup, disable_web_page_preview=True)
+    except Exception:
+        await message.answer(text, reply_markup=markup, disable_web_page_preview=True)
 
 
 async def ensure_user(session, telegram_user, start_payload: str | None = None):
@@ -119,8 +127,8 @@ async def subscription_check(callback: CallbackQuery, session):
 
     is_subscribed, missing, api_error, unconfigured = await check_subscription(callback.bot, session, callback.from_user.id)
     if not is_subscribed:
-        await callback.answer("Подписка не подтверждена. Проверьте новости и чат.", show_alert=True)
-        await show_subscription_required(callback.message, session, start_payload, api_error, unconfigured, missing)
+        await callback.answer()
+        await update_subscription_required(callback.message, session, missing, start_payload)
         return
 
     await ensure_user(session, callback.from_user, start_payload)
@@ -130,6 +138,21 @@ async def subscription_check(callback: CallbackQuery, session):
     except Exception:
         pass
     await show_main_menu(callback.message, callback.from_user.first_name)
+
+
+@router.message(Command("set_required_chat"))
+async def set_required_chat_from_group(message: Message, session):
+    """Admin-only: run this command inside the private/public store group once."""
+    from config.settings import settings
+    from services.shop_settings import set_shop_setting
+
+    if not message.from_user or message.from_user.id not in settings.admins:
+        return
+    if message.chat.type not in {"group", "supergroup"}:
+        await message.answer("Эту команду нужно отправить непосредственно в чате магазина.")
+        return
+    await set_shop_setting(session, "required_chat_id", str(message.chat.id))
+    await message.answer("✅ ID чата магазина сохранён. Теперь подписка на чат будет проверяться по этой группе.")
 
 
 @router.message(Command("help"))

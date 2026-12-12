@@ -3,7 +3,7 @@ from database.models.shop_setting import ShopSetting
 from config.settings import settings
 
 DEFAULTS = {
-    "required_channel_id": "@bdaka_store",
+    "required_channel_id": "",
     "required_channel_url": settings.shop_news_url,
     "required_chat_id": "",
     "required_chat_url": settings.shop_chat_url,
