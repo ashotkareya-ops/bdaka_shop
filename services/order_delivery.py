@@ -105,29 +105,12 @@ async def send_order_txt(bot, order_id: int, telegram_id: int):
         keys = (await session.scalars(select(DigitalKey).where(DigitalKey.order_id == order.id).order_by(DigitalKey.id))).all()
         if not keys or any(not key.code for key in keys):
             return False
-        quantity = order.quantity or 1
-        unit_price = order.price / quantity
-        price_text = f"{unit_price:,.2f}".replace(",", " ")
-        total_text = f"{order.price:,.2f}".replace(",", " ")
-        stock_value = product.supplier_stock if product.supplier_stock is not None else "уточняется"
-        description = product.description or "не указано"
-        # Подставляем переменные в TXT так же, как в карточке товара.
-        replacements = {
-            "{{price}}": price_text,
-            "{{price_rub}}": price_text,
-            "{{currency}}": "RUB",
-            "{{stock}}": str(stock_value),
-            "{{total}}": total_text,
-        }
-        for placeholder, value in replacements.items():
-            description = description.replace(placeholder, value)
-
         content = (
             f"Заказ #{order.id}\n"
             f"Товар: {product.name}\n"
-            f"Описание: {description}\n"
-            f"Количество: {quantity}\n"
-            f"Сумма: {total_text} RUB\n"
+            f"Описание: {product.description or 'не указано'}\n"
+            f"Количество: {order.quantity or 1}\n"
+            f"Сумма: {order.price:.2f} RUB\n"
             f"Статус: Выполнен\n"
             f"Дата: {_date_text(order.created_at)}\n\n"
             f"Коды / ссылки активации:\n" + "\n".join(key.code for key in keys) + "\n"

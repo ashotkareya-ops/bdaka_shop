@@ -7,6 +7,7 @@ from bot.handlers import setup_routers
 from bot.handlers.errors import on_error
 from bot.middlewares.throttling import CallbackThrottlingMiddleware
 from bot.middlewares.database import DatabaseMiddleware
+from bot.middlewares.subscription import SubscriptionMiddleware
 from config.settings import settings
 
 async def _add_default_close_button(make_request, bot, method):
@@ -42,6 +43,9 @@ def create_dispatcher():
     dp = Dispatcher()
     dp.update.middleware(DatabaseMiddleware())
     dp.callback_query.middleware(CallbackThrottlingMiddleware())
+    subscription_middleware = SubscriptionMiddleware()
+    dp.message.middleware(subscription_middleware)
+    dp.callback_query.middleware(subscription_middleware)
     dp.errors.register(on_error)
     setup_routers(dp)
     return dp

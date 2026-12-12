@@ -41,6 +41,7 @@ class DescriptionStates(StatesGroup):
 
 class ProfileLinkStates(StatesGroup):
     waiting_for_url = State()
+    waiting_for_subscription_id = State()
 
 
 class CategoryStates(StatesGroup):
@@ -59,6 +60,8 @@ def _profile_links_keyboard():
     kb = InlineKeyboardBuilder()
     for key, (_, title) in PROFILE_LINKS.items():
         kb.button(text=f"✏️ {title}", callback_data=f"admin:profile_link:edit:{key}")
+    kb.button(text="🔐 ID канала для обязательной подписки", callback_data="admin:subscription_id:channel")
+    kb.button(text="🔐 ID чата для обязательного вступления", callback_data="admin:subscription_id:chat")
     kb.button(text="⬅️ В меню администратора", callback_data="admin:home")
     kb.adjust(1)
     return kb.as_markup()
@@ -69,7 +72,10 @@ async def _show_profile_links(target, session, edit=False):
     for _, (setting_key, title) in PROFILE_LINKS.items():
         value = (await get_shop_setting(session, setting_key) or "").strip()
         labels.append(f"{title}: {escape(value) if value else '— отключена'}")
-    body = "🔗 <b>Ссылки профиля</b>\n\n" + "\n".join(labels) + "\n\nВыбери ссылку, которую нужно изменить. Отправь новый URL; чтобы отключить кнопку, отправь 0."
+    channel_id = await get_shop_setting(session, "required_channel_id")
+    chat_id = await get_shop_setting(session, "required_chat_id")
+    labels.extend([f"🔐 ID канала для проверки подписки: {escape(channel_id or '— не задан')}", f"🔐 ID чата для проверки вступления: {escape(chat_id or '— не задан')}"])
+    body = "🔗 <b>Ссылки профиля и обязательные подписки</b>\n\n" + "\n".join(labels) + "\n\nСсылки задаются в первых четырёх пунктах. ID канала и чата нужны для проверки участия. Для отключения ID отправь 0."
     if edit:
         await target.message.edit_text(body, reply_markup=_profile_links_keyboard())
         await target.answer()
@@ -125,8 +131,66 @@ async def admin_profile_link_save(message: Message, state: FSMContext, session):
             return
     setting_key, title = PROFILE_LINKS[key]
     await set_shop_setting(session, setting_key, value)
+    if key == "news":
+        await set_shop_setting(session, "required_channel_url", value)
+    elif key == "chat":
+        await set_shop_setting(session, "required_chat_url", value)
     await state.clear()
     await message.answer(f"✅ {title}: {'отключена' if not value else escape(value)}\n\nИзменение сохранено. Открой профиль заново, чтобы увидеть обновлённую кнопку.", reply_markup=_profile_links_keyboard())
+
+
+@router.callback_query(F.data.startswith("admin:subscription_id:"))
+async def admin_subscription_id_edit(callback: CallbackQuery, state: FSMContext):
+    if callback.from_user.id not in settings.admins:
+        await callback.answer("Нет доступа", show_alert=True)
+        return
+    target = callback.data.rsplit(":", 1)[-1]
+    if target not in {"channel", "chat"}:
+        await callback.answer("Неизвестный тип подписки", show_alert=True)
+        return
+    await state.update_data(subscription_target=target)
+    await state.set_state(ProfileLinkStates.waiting_for_subscription_id)
+    label = "канала новостей" if target == "channel" else "чата магазина"
+    await callback.message.answer(
+        f"Отправь ID или @username {label}.\n\n"
+        "Для публичного канала/чата: @username. Для приватного чата: числовой ID вида -1001234567890.\n"
+        "Чтобы отключить проверку этого места, отправь 0.\n"
+        "Важно: бот должен быть администратором канала/чата. Для отмены: /cancel"
+    )
+    await callback.answer()
+
+
+@router.message(ProfileLinkStates.waiting_for_subscription_id)
+async def admin_subscription_id_save(message: Message, state: FSMContext, session):
+    if not is_admin(message):
+        return
+    raw = (message.text or "").strip()
+    if raw.lower() == "/cancel":
+        await state.clear()
+        await message.answer("Изменение отменено.", reply_markup=admin_keyboard())
+        return
+    data = await state.get_data()
+    target = data.get("subscription_target")
+    if target not in {"channel", "chat"}:
+        await state.clear()
+        await message.answer("Не удалось определить тип подписки. Открой настройки заново.")
+        return
+    if raw == "0":
+        value = ""
+    elif raw.startswith("-") and raw[1:].isdigit():
+        value = raw
+    elif raw.startswith("@") and len(raw) > 2:
+        value = raw
+    elif raw.isdigit():
+        value = raw
+    else:
+        await message.answer("Неверный формат. Укажи @username или числовой ID вида -1001234567890.")
+        return
+    key = "required_channel_id" if target == "channel" else "required_chat_id"
+    await set_shop_setting(session, key, value)
+    await state.clear()
+    await message.answer("✅ ID обязательной подписки сохранён. Проверка будет применяться сразу.",
+                         reply_markup=_profile_links_keyboard())
 
 
 def is_admin(message):
