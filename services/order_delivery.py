@@ -9,6 +9,7 @@ from database.models.order import Order
 from database.models.product import Product
 from database.models.digital_key import DigitalKey
 from database.models.user import User
+from services.shop_settings import get_shop_setting
 
 
 def _is_url(value: str) -> bool:
@@ -35,7 +36,7 @@ def _receipt_text(order, product):
     )
 
 
-def _delivery_keyboard(order_id: int, delivery: str) -> InlineKeyboardMarkup:
+def _delivery_keyboard(order_id: int, delivery: str, support_url: str) -> InlineKeyboardMarkup:
     kb = InlineKeyboardBuilder()
     if _is_url(delivery):
         kb.button(text="🌐 Открыть активацию", url=delivery)
@@ -43,7 +44,7 @@ def _delivery_keyboard(order_id: int, delivery: str) -> InlineKeyboardMarkup:
         kb.button(text="🌐 Открыть активацию", callback_data=f"order:activate:{order_id}")
     kb.button(text="📋 Скопировать код / данные", callback_data=f"order:copy:{order_id}")
     kb.button(text="📄 Скачать TXT", callback_data=f"order:txt:{order_id}")
-    kb.button(text=f"🆘 Помощь по заказу #{order_id}", url=settings.shop_support_url)
+    kb.button(text=f"🆘 Помощь по заказу #{order_id}", url=support_url)
     kb.adjust(1)
     return kb.as_markup()
 
@@ -78,7 +79,8 @@ async def send_order_delivery(bot, order_id: int):
             )
         else:
             delivery_text = intro + (delivery if is_link else f"<code>{escape(delivery)}</code>")
-        keyboard = _delivery_keyboard(order.id, delivery)
+        support_url = await get_shop_setting(session, "shop_support_url")
+        keyboard = _delivery_keyboard(order.id, delivery, support_url)
         telegram_id = user.telegram_id
 
     await bot.send_message(telegram_id, receipt)

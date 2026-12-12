@@ -5,5 +5,6 @@ def main_menu():
     kb.button(text="🛍 Каталог", callback_data="menu:catalog")
     kb.button(text="👤 Профиль", callback_data="menu:profile")
     kb.button(text="🔗 Полезные ссылки", callback_data="menu:links")
-    kb.adjust(2, 1)
+    kb.button(text="🤝 Партнёрам / API", callback_data="partner:api")
+    kb.adjust(2, 1, 1)
     return kb.as_markup()

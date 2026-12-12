@@ -987,8 +987,10 @@ async def sync_supplier(message: Message, session):
             f"Добавлено новых: {result['created']}\n"
             f"Обновлено: {result['updated']}\n"
             f"Пропущено из-за неполных данных: {result['skipped']}\n"
-            f"Недоступно у поставщика: {result['unavailable']}\n\n"
-            "Новые товары импортируются выключенными с ценой 0 ₽. "
+            f"Недоступно у поставщика: {result['unavailable']}\n"
+            f"Отключено отсутствующих товаров: {result.get('deactivated', 0)}\n"
+            + ("⚠️ Очистка пропущена: каталог мог быть неполным или содержал некорректные записи.\n\n" if result.get("cleanup_skipped") else "\n")
+            + "Новые товары импортируются выключенными с ценой 0 ₽. "
             "Установи розничную цену командой /setprice PRODUCT_ID ЦЕНА."
         )
     except Exception as exc:
@@ -1519,7 +1521,9 @@ async def admin_sync_callback(callback: CallbackQuery, session):
             f"Добавлено: {result['created']}\n"
             f"Обновлено: {result['updated']}\n"
             f"Пропущено: {result['skipped']}\n"
-            f"Недоступно: {result['unavailable']}"
+            f"Недоступно: {result['unavailable']}\n"
+            f"Отключено отсутствующих товаров: {result.get('deactivated', 0)}"
+            + ("\n⚠️ Автоочистка пропущена: каталог мог быть неполным." if result.get("cleanup_skipped") else "")
         )
     except Exception as exc:
         await session.rollback()

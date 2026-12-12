@@ -20,6 +20,7 @@ class Product(Base):
     markup_percent: Mapped[float] = mapped_column(Float, default=30.0, nullable=False)
     supplier_stock: Mapped[int | None] = mapped_column(Integer, nullable=True)
     supplier_available: Mapped[bool] = mapped_column(Boolean, default=True, nullable=False)
+    supplier_missing: Mapped[bool] = mapped_column(Boolean, default=False, nullable=False)
     supplier_synced_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
 
     category = relationship("Category", back_populates="products")

@@ -11,16 +11,17 @@ from config.settings import settings
 from database.engine import SessionLocal
 from database.models.order import Order
 from database.models.product import Product
+from services.shop_settings import get_shop_setting
 
 log = logging.getLogger(__name__)
 
 
-def _reviews_chat_id() -> str:
+def _reviews_chat_id(value: str) -> str:
     """
     Resolve the reviews destination from config/settings.py.
     Supports @username, https://t.me/username and numeric channel IDs.
     """
-    value = (settings.shop_reviews_url or "").strip()
+    value = (value or "").strip()
     if not value:
         raise ValueError("SHOP_REVIEWS_URL / shop_reviews_url is empty")
 
@@ -79,6 +80,7 @@ async def publish_purchase_notice(bot, order_id: int) -> bool:
 
             product_name = escape(product.name)
             time_text = created_at.strftime("%d-%m-%Y %H:%M MSK")
+            reviews_url = await get_shop_setting(session, "shop_reviews_url")
 
         purchase_id = hashlib.sha256(
             f"BDAKA-PURCHASE-{order_id}".encode("utf-8")
@@ -94,7 +96,7 @@ async def publish_purchase_notice(bot, order_id: int) -> bool:
             "</blockquote>"
         )
 
-        chat_id = _reviews_chat_id()
+        chat_id = _reviews_chat_id(reviews_url)
         message = await bot.send_message(
             chat_id=chat_id,
             text=text,

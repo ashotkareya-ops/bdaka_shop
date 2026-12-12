@@ -497,7 +497,7 @@ async def back_to_profile(callback: CallbackQuery, session):
             "profile.png",
             f"👤 <b>Профиль</b>\n\nID: <code>{user.telegram_id}</code>\n"
             f"Баланс: <b>{user.balance:.2f} ₽</b>\nПокупок: {user.purchase_count}",
-            reply_markup=profile_keyboard(),
+            reply_markup=profile_keyboard(callback.from_user.id in settings.admins),
         )
     await callback.answer()
 
