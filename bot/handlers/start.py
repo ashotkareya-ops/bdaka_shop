@@ -18,7 +18,7 @@ router = Router()
 log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-SUBSCRIPTION_BANNER = PROJECT_ROOT / "assets" / "banners" / "subscription.png"
+SUBSCRIPTION_BANNER = PROJECT_ROOT / "assets" / "banners" / "home.png"
 
 
 async def subscription_keyboard(session, missing: list[str] | None = None, start_payload: str | None = None):
