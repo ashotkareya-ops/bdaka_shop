@@ -13,7 +13,7 @@ from payments.providers.platega import PlategaClient, PlategaError
 from services.supplier_sync import _markup
 
 
-def test_zero_markup_is_not_replaced_by_default_30():
+def test_markup_defaults_to_zero_and_zero_is_valid():
     assert _markup(SimpleNamespace(markup_percent=0.0)) == 0.0
     assert _markup(SimpleNamespace(markup_percent=None)) == 0.0
     assert _markup(SimpleNamespace(markup_percent=45)) == 45.0

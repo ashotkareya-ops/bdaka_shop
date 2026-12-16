@@ -37,10 +37,19 @@ class Settings(BaseSettings):
     platega_webhook_host: str = "0.0.0.0"
     platega_webhook_port: int = 80
     platega_webhook_path: str = "/api/payments/platega/webhook"
+    # Re-ask Platega's API before trusting a CONFIRMED callback (defence if the shared secret ever leaks).
+    platega_verify_callback: bool = Field(default=True, alias="PLATEGA_VERIFY_CALLBACK")
     # How often unfinished Platega/Crypto Pay payments are re-checked via API.
     # This is the safety net for lost or unreachable webhooks.
     payment_poll_interval: float = Field(default=20.0, alias="PAYMENT_POLL_INTERVAL")
-    partner_worker_poll_interval: float = Field(default=5.0, alias="PARTNER_WORKER_POLL_INTERVAL")
+    partner_worker_poll_interval: float = Field(default=10.0, alias="PARTNER_WORKER_POLL_INTERVAL")
+    # While no partner orders arrive, check this rarely (seconds). Each check wakes a serverless DB
+    # for ~5 minutes, so a long interval = big savings. After an order it polls fast for 10 minutes.
+    partner_worker_idle_interval: float = Field(default=1800.0, alias="PARTNER_WORKER_IDLE_INTERVAL")
+    # Set to false if you do not use the partner API: the worker polls the database and keeps Neon awake.
+    partner_worker_enabled: bool = Field(default=True, alias="PARTNER_WORKER_ENABLED")
+    # Safety-net scan for "paid but never fulfilled" orders (startup + this interval, seconds).
+    stuck_orders_check_interval: float = Field(default=21600.0, alias="STUCK_ORDERS_CHECK_INTERVAL")
 
     # Crypto Pay (Crypto Bot): https://help.crypt.bot/crypto-pay-api
     crypto_pay_token: str = Field(default="", alias="CRYPTO_PAY_TOKEN")

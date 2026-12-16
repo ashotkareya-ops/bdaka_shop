@@ -1,6 +1,10 @@
+import re
+import time
+
 from sqlalchemy import select
-from database.models.shop_setting import ShopSetting
+
 from config.settings import settings
+from database.models.shop_setting import ShopSetting
 
 DEFAULTS = {
     "required_channel_id": "",
@@ -13,9 +17,26 @@ DEFAULTS = {
     "shop_reviews_url": settings.shop_reviews_url,
 }
 
+# Settings are read on almost every screen (profile links, support button, subscription gate).
+# A short cache removes those queries; set_shop_setting() updates it immediately.
+_CACHE_TTL = 30.0
+_CACHE: dict[str, tuple[float, str | None]] = {}
+
+
+def clear_cache() -> None:
+    _CACHE.clear()
+
+
 async def get_shop_setting(session, key: str) -> str:
-    value = await session.scalar(select(ShopSetting.value).where(ShopSetting.key == key))
+    now = time.monotonic()
+    cached = _CACHE.get(key)
+    if cached and cached[0] > now:
+        value = cached[1]
+    else:
+        value = await session.scalar(select(ShopSetting.value).where(ShopSetting.key == key))
+        _CACHE[key] = (now + _CACHE_TTL, value)
     return value if value is not None else DEFAULTS.get(key, "")
+
 
 async def set_shop_setting(session, key: str, value: str) -> None:
     setting = await session.get(ShopSetting, key)
@@ -24,10 +45,14 @@ async def set_shop_setting(session, key: str, value: str) -> None:
     else:
         session.add(ShopSetting(key=key, value=value))
     await session.commit()
+    _CACHE[key] = (time.monotonic() + _CACHE_TTL, value)
+
+
+_TG_URL_RE = re.compile(r"https://t\.me/[A-Za-z0-9_+/\-]{2,128}")
 
 
 def normalize_telegram_url(value: str) -> str:
-    """Accept @username, username or a Telegram URL and return a t.me URL."""
+    """Accept @username, username or a Telegram URL and return a clean t.me URL."""
     value = (value or "").strip()
     if not value:
         return ""
@@ -35,11 +60,14 @@ def normalize_telegram_url(value: str) -> str:
         value = value[1:]
     if value.startswith("t.me/"):
         value = "https://" + value
-    if value.startswith("https://t.me/"):
-        return value.rstrip("/")
     if value.startswith("https://telegram.me/"):
-        return "https://t.me/" + value.split("telegram.me/", 1)[1].rstrip("/")
-    if value and all(ch.isalnum() or ch == "_" for ch in value) and len(value) <= 64:
+        value = "https://t.me/" + value.split("telegram.me/", 1)[1]
+    if value.startswith("https://t.me/"):
+        value = value.rstrip("/")
+        # Only safe characters: the link is placed into buttons and HTML messages.
+        if _TG_URL_RE.fullmatch(value):
+            return value
+    elif value and all(ch.isalnum() or ch == "_" for ch in value) and len(value) <= 64:
         return f"https://t.me/{value}"
     raise ValueError("Укажи @username или ссылку https://t.me/username")
 

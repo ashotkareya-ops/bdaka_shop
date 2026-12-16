@@ -2,6 +2,7 @@ from datetime import datetime
 from sqlalchemy import Float, String, ForeignKey, DateTime, Text
 from sqlalchemy.orm import Mapped, mapped_column
 from database.base import Base
+from utils.timeutil import utcnow
 
 class Payment(Base):
     __tablename__ = "payments"
@@ -15,4 +16,4 @@ class Payment(Base):
     payload: Mapped[str | None] = mapped_column(String(200), nullable=True)
     status: Mapped[str] = mapped_column(String(30), default="PENDING")
     confirmed_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
-    created_at: Mapped[datetime] = mapped_column(DateTime, default=datetime.utcnow)
+    created_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)

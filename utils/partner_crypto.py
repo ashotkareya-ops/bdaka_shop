@@ -1,4 +1,3 @@
-import os
 from cryptography.fernet import Fernet
 from config.settings import settings
 

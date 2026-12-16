@@ -16,7 +16,7 @@ def verify_webhook_signature(token: str, raw_body: bytes, signature: str) -> boo
         return False
     secret = hashlib.sha256(token.encode("utf-8")).digest()
     expected = hmac.new(secret, raw_body, hashlib.sha256).hexdigest()
-    return hmac.compare_digest(expected, signature.strip().lower())
+    return hmac.compare_digest(expected.encode("ascii"), signature.strip().lower().encode("utf-8", "replace"))
 
 
 class CryptoBotClient:

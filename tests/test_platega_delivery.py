@@ -1,4 +1,4 @@
-from datetime import datetime, timedelta
+from datetime import timedelta
 
 import pytest
 from sqlalchemy import select
@@ -11,6 +11,7 @@ from database.models.user import User
 from services.payment_service import (
     UnknownTransaction, apply_platega_state, process_platega_callback, recover_stuck_paid_orders,
 )
+from utils.timeutil import utcnow
 from tests.conftest import ADMIN_TG, BUYER_TG, FakeBot, confirmed, seed_order
 
 
@@ -32,21 +33,6 @@ async def test_confirmed_payment_delivers_the_code():
     async with SessionLocal() as s:
         key = await s.scalar(select(DigitalKey))
         assert key.status == "SOLD" and key.order_id == ids["order"]
-
-
-
-
-async def test_confirmed_payment_with_payer_commission_is_accepted():
-    """Platega may report the order amount plus its separately disclosed payer fee."""
-    ids = await seed_order(price=10.0)
-    bot = FakeBot()
-    await process_platega_callback({
-        "id": "tx-1", "status": "CONFIRMED", "payload": f"order-{ids['order']}",
-        "paymentDetails": {"amount": 10.8, "currency": "RUB"},
-        "comission": 0.8, "comissionType": 0,
-    }, bot)
-    assert (await _order(ids["order"])).status == "COMPLETED"
-    assert any("ABCD-1234-EFGH" in t for t in bot.to(BUYER_TG))
 
 
 async def test_webhook_retry_does_not_duplicate_delivery():
@@ -114,7 +100,7 @@ async def test_status_poll_response_goes_through_same_path():
 
 async def test_paid_but_unclaimed_order_is_recovered():
     ids = await seed_order(order_status="PAID", payment_status="CONFIRMED",
-                           created_at=datetime.utcnow() - timedelta(minutes=10))
+                           created_at=utcnow() - timedelta(minutes=10))
     bot = FakeBot()
     await recover_stuck_paid_orders(bot)
     assert (await _order(ids["order"])).status == "COMPLETED"

@@ -1,6 +1,6 @@
 import hmac
 import logging
-from datetime import datetime, timedelta
+from datetime import timedelta
 from html import escape
 
 from sqlalchemy import select
@@ -16,6 +16,7 @@ from config.settings import settings
 from suppliers.sandromania.client import SandromaniaClient
 from services.order_delivery import send_order_delivery
 from services.review_publisher import publish_purchase_notice
+from utils.timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
@@ -28,13 +29,14 @@ class UnknownTransaction(ValueError):
 
 
 def verify_callback_headers(headers) -> bool:
-    merchant = headers.get("X-MerchantId", "")
-    secret = headers.get("X-Secret", "")
-    return bool(
-        settings.platega_enabled
-        and hmac.compare_digest(merchant, settings.platega_merchant_id)
-        and hmac.compare_digest(secret, settings.platega_secret)
-    )
+    if not settings.platega_enabled:
+        return False
+    # Compare bytes: hmac.compare_digest raises TypeError on non-ASCII str, which an attacker could trigger.
+    merchant = headers.get("X-MerchantId", "").encode("utf-8", "replace")
+    secret = headers.get("X-Secret", "").encode("utf-8", "replace")
+    ok_merchant = hmac.compare_digest(merchant, settings.platega_merchant_id.encode("utf-8"))
+    ok_secret = hmac.compare_digest(secret, settings.platega_secret.encode("utf-8"))
+    return ok_merchant and ok_secret
 
 
 async def _safe_send(bot, chat_id, text: str, **kwargs) -> bool:
@@ -78,7 +80,7 @@ async def _deliver(bot, order_id: int, telegram_id: int | None) -> bool:
     return ok
 
 
-async def process_platega_callback(data: dict, bot):
+async def _process_platega_callback(data: dict, bot):
     """Apply a Platega callback / status response idempotently.
 
     Safe to call many times (webhook retries, the poller and the "check payment"
@@ -148,7 +150,7 @@ async def process_platega_callback(data: dict, bot):
             was_confirmed = payment.status == "CONFIRMED"
             if not was_confirmed:
                 payment.status = "CONFIRMED"
-                payment.confirmed_at = datetime.utcnow()
+                payment.confirmed_at = utcnow()
             user = await session.scalar(
                 select(User).where(User.id == payment.user_id).with_for_update()
             )
@@ -197,6 +199,29 @@ async def process_platega_callback(data: dict, bot):
         if payment.status != "CONFIRMED":      # never downgrade a confirmed payment
             payment.status = status[:30]
         await session.commit()
+
+
+async def process_platega_callback(data: dict, bot):
+    await _process_platega_callback(data, bot)
+    status = str(data.get("status") or data.get("state") or "").upper()
+    if status == "CONFIRMED" or status in PLATEGA_FINAL_FAIL:
+        from services import payment_watch
+        payment_watch.unwatch(str(data.get("transactionId") or data.get("transaction_id") or data.get("id") or ""))
+
+
+async def callback_confirmed_by_api(external_id: str) -> bool | None:
+    """True/False = Platega's API says CONFIRMED / something else. None = could not tell (fail open)."""
+    from payments.providers.platega import PlategaClient
+    try:
+        state = await PlategaClient().get_transaction(external_id)
+    except Exception:
+        log.warning("Could not verify Platega callback %s through the API; trusting the signed callback",
+                    external_id, exc_info=True)
+        return None
+    status = str(state.get("status") or state.get("state") or "").upper()
+    if not status:
+        return None
+    return status == "CONFIRMED"
 
 
 async def apply_platega_state(state: dict, external_id: str, bot) -> str:
@@ -390,7 +415,7 @@ async def process_cryptobot_invoice(invoice: dict, bot) -> str:
                     raise ValueError("Crypto Pay amount mismatch")
             if payment.status != "CONFIRMED":
                 payment.status = "CONFIRMED"
-                payment.confirmed_at = datetime.utcnow()
+                payment.confirmed_at = utcnow()
                 newly_confirmed = True
                 if order.status == OrderStatus.PENDING.value:
                     order.status = OrderStatus.PAID.value
@@ -425,7 +450,7 @@ async def recover_stuck_paid_orders(bot):
         stuck_paid = (await session.scalars(
             select(Order.id).where(
                 Order.status == OrderStatus.PAID.value,
-                Order.created_at < datetime.utcnow() - timedelta(minutes=1),
+                Order.created_at < utcnow() - timedelta(minutes=1),
             )
         )).all()
     for order_id in stuck_paid:
@@ -435,67 +460,90 @@ async def recover_stuck_paid_orders(bot):
             log.exception("Recovery fulfilment failed for order %s", order_id)
 
 
-async def poll_pending_platega_payments(bot):
-    """Ask Platega about every unfinished payment. Works even if the webhook never arrives."""
-    from payments.providers.platega import PlategaClient
+async def load_pending_into_watch():
+    """One query at startup: re-arm the watch list after a restart."""
+    from services import payment_watch
 
     async with SessionLocal() as session:
-        pending = (await session.execute(
-            select(Payment.id, Payment.external_id).where(
-                Payment.provider == "platega",
+        rows = (await session.execute(
+            select(Payment.provider, Payment.external_id).where(
+                Payment.provider.in_(["platega", "cryptobot"]),
                 Payment.status == "PENDING",
                 Payment.external_id.is_not(None),
-                Payment.created_at > datetime.utcnow() - timedelta(days=3),
+                Payment.created_at > utcnow() - timedelta(days=3),
             )
         )).all()
-    if not pending:
-        return
-    client = PlategaClient()
-    for payment_id, external_id in pending:
-        try:
-            state = await client.get_transaction(external_id)
-            await apply_platega_state(state, external_id, bot)
-        except Exception:
-            log.warning("Platega status poll failed for payment %s", payment_id, exc_info=True)
+    for provider, external_id in rows:
+        payment_watch.watch(provider, external_id)
+    if rows:
+        log.info("Watching %s unfinished payments after startup", len(rows))
 
 
-async def poll_pending_crypto_payments(bot):
-    """Check all unfinished Crypto Pay invoices (works without a public webhook URL)."""
-    from payments.providers.cryptobot import CryptoBotClient
+async def poll_watched_payments(bot):
+    """Ask the providers about unfinished payments. Touches the DB only when one changes state."""
+    from services import payment_watch
 
-    async with SessionLocal() as session:
-        pending = (await session.scalars(
-            select(Payment.external_id).where(
-                Payment.provider == "cryptobot",
-                Payment.status == "PENDING",
-                Payment.external_id.is_not(None),
-                Payment.created_at > datetime.utcnow() - timedelta(days=3),
-            )
-        )).all()
-    if not pending:
-        return
-    client = CryptoBotClient()
-    for i in range(0, len(pending), 100):
-        chunk = list(pending[i:i + 100])
-        for invoice in await client.get_invoices(chunk):
+    watched = payment_watch.items()
+    if not watched:
+        return  # nothing pending: no API calls, no database access
+    platega_ids = [ext for provider, ext in watched if provider == "platega"]
+    crypto_ids = [ext for provider, ext in watched if provider == "cryptobot"]
+
+    if platega_ids and settings.platega_enabled:
+        from payments.providers.platega import PlategaClient
+        client = PlategaClient()
+        for external_id in platega_ids:
             try:
-                await process_cryptobot_invoice(invoice, bot)
+                state = await client.get_transaction(external_id)
+                status = await apply_platega_state(state, external_id, bot)
+            except UnknownTransaction:
+                payment_watch.unwatch(external_id)
             except Exception:
-                log.exception("Crypto Pay invoice %s processing failed", invoice.get("invoice_id"))
+                log.warning("Platega status poll failed for %s", external_id, exc_info=True)
+                continue
+            else:
+                if status == "CONFIRMED" or status in PLATEGA_FINAL_FAIL:
+                    payment_watch.unwatch(external_id)
+
+    if crypto_ids and settings.crypto_pay_enabled:
+        from payments.providers.cryptobot import CryptoBotClient
+        client = CryptoBotClient()
+        for i in range(0, len(crypto_ids), 100):
+            try:
+                invoices = await client.get_invoices(crypto_ids[i:i + 100])
+            except Exception:
+                log.warning("Crypto Pay status poll failed", exc_info=True)
+                continue
+            for invoice in invoices:
+                if str(invoice.get("status") or "").lower() not in {"paid", "expired"}:
+                    continue
+                try:
+                    await process_cryptobot_invoice(invoice, bot)
+                    payment_watch.unwatch(str(invoice.get("invoice_id")))
+                except Exception:
+                    log.exception("Crypto Pay invoice %s processing failed", invoice.get("invoice_id"))
 
 
 async def payment_poller(bot):
-    """One background loop for every provider + recovery of stuck paid orders."""
+    """Background loop. Idle = zero database traffic, so a serverless DB can go to sleep."""
     import asyncio
+    import time
+    try:
+        await load_pending_into_watch()
+        await recover_stuck_paid_orders(bot)
+    except asyncio.CancelledError:
+        raise
+    except Exception:
+        log.exception("Payment poller startup scan failed")
+    last_recovery = time.monotonic()
     while True:
         try:
-            if settings.platega_enabled:
-                await poll_pending_platega_payments(bot)
-            if settings.crypto_pay_enabled:
-                await poll_pending_crypto_payments(bot)
-            await recover_stuck_paid_orders(bot)
+            await poll_watched_payments(bot)
+            if time.monotonic() - last_recovery >= settings.stuck_orders_check_interval:
+                last_recovery = time.monotonic()
+                await recover_stuck_paid_orders(bot)
             if settings.sandromania_enabled:
-                await supplier_balance_watch(bot)
+                await supplier_balance_watch(bot)  # supplier API only, rate-limited to 30 min
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -563,7 +611,7 @@ async def _process_crypto_topup(session, payment, invoice: dict, status: str, bo
     if not user:
         raise ValueError("User for top-up payment was not found")
     payment.status = "CONFIRMED"
-    payment.confirmed_at = datetime.utcnow()
+    payment.confirmed_at = utcnow()
     from services.balance_service import add_balance
     await add_balance(session, user, float(payment.amount),
                       f"Пополнение через Crypto Bot #{payment.id}", transaction_type="TOPUP")

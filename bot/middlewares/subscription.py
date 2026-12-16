@@ -13,8 +13,15 @@ class SubscriptionMiddleware(BaseMiddleware):
 
         if isinstance(event, CallbackQuery) and (event.data or "").startswith("subscription:"):
             return await handler(event, data)
-        if isinstance(event, Message) and (event.text or "").startswith("/start"):
-            return await handler(event, data)
+        if isinstance(event, Message):
+            # A paid Telegram Stars order must be fulfilled even if the buyer has just left the channel.
+            if event.successful_payment is not None:
+                return await handler(event, data)
+            if (event.text or "").startswith("/start"):
+                return await handler(event, data)
+            # The bot may sit in the shop group (for /set_required_chat): never answer group traffic.
+            if event.chat.type != "private":
+                return await handler(event, data)
 
         session = data.get("session")
         if session is None:

@@ -18,6 +18,7 @@ from bot.keyboards.payments import (
     sbp_amount_keyboard, sbp_confirm_keyboard, platega_topup_amount_keyboard,
 )
 from config.settings import settings
+from services import payment_watch
 from utils.ttl import TTLSet
 from utils.validators import parse_amount
 from bot.keyboards.profile import profile_keyboard
@@ -123,6 +124,7 @@ async def _create_platega_topup(message: Message, session, telegram_id: int, amo
         payment.payment_url = invoice["url"]
         payment.status = "PENDING"
         await session.commit()
+        payment_watch.watch("platega", payment.external_id)
     except Exception:
         log.exception("Could not create Platega top-up invoice payment_id=%s", payment.id)
         payment.status = "FAILED"
@@ -473,7 +475,7 @@ async def receive_successful_stars_payment(message: Message, session):
     charge_id = successful.telegram_payment_charge_id
     payment.status = "CONFIRMED"
     payment.external_id = charge_id
-    payment.confirmed_at = __import__("datetime").datetime.utcnow()
+    payment.confirmed_at = __import__("datetime").utcnow()
     await add_balance(
         session,
         user,
@@ -574,6 +576,7 @@ async def _create_crypto_topup(message: Message, session, telegram_id: int, usd:
         payment.payment_url = str(pay_url)
         payment.status = "PENDING"
         await session.commit()
+        payment_watch.watch("cryptobot", payment.external_id)
     except Exception:
         log.exception("Could not create Crypto Pay top-up invoice payment_id=%s", payment.id)
         payment.status = "FAILED"

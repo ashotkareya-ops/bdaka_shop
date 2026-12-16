@@ -37,7 +37,8 @@ async def subscription_keyboard(session, missing: list[str] | None = None, start
 
 
 async def check_subscription(bot, session, user_id: int):
-    return await check_required_subscriptions(bot, session, user_id)
+    # /start and the "check subscription" button must always see the fresh state.
+    return await check_required_subscriptions(bot, session, user_id, use_cache=False)
 
 
 async def show_subscription_required(target, session, start_payload: str | None = None,

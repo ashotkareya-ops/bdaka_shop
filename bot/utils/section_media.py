@@ -34,6 +34,32 @@ async def _delete_previous(bot, chat_id: int, keep_message_id: int | None = None
     else:
         _ACTIVE_SCREENS.pop(chat_id, None)
 
+# Banners are 0.5-1.8 MB. Uploading them on every screen change made navigation slow, so the
+# first upload's Telegram file_id is cached and reused (Telegram then does not re-transfer the file).
+_FILE_IDS: dict[str, str] = {}
+
+
+def _remember(banner_name: str, result) -> None:
+    photos = getattr(result, "photo", None)
+    if photos:
+        _FILE_IDS[banner_name] = photos[-1].file_id
+
+
+async def _with_photo(banner_name: str, path: Path, call):
+    """call(photo) -> awaitable. Tries the cached file_id first; on a stale id uploads the file again."""
+    cached = _FILE_IDS.get(banner_name)
+    if cached:
+        try:
+            return await call(cached)
+        except TelegramBadRequest as exc:
+            if "not modified" in str(exc):
+                raise
+            _FILE_IDS.pop(banner_name, None)  # stale/invalid id: fall back to a fresh upload
+    result = await call(FSInputFile(path))
+    _remember(banner_name, result)
+    return result
+
+
 async def send_section(target: Message, banner_name: str, caption: str, reply_markup=None):
     chat_id = target.chat.id
     bot = target.bot
@@ -48,14 +74,10 @@ async def send_section(target: Message, banner_name: str, caption: str, reply_ma
             pass
         await _delete_previous(bot, chat_id)
         if path.is_file():
-            sent = await bot.send_photo(
-                chat_id=chat_id, photo=FSInputFile(path),
-                caption=caption, reply_markup=reply_markup,
-            )
+            sent = await _with_photo(banner_name, path, lambda photo: bot.send_photo(
+                chat_id=chat_id, photo=photo, caption=caption, reply_markup=reply_markup))
         else:
-            sent = await bot.send_message(
-                chat_id=chat_id, text=caption, reply_markup=reply_markup,
-            )
+            sent = await bot.send_message(chat_id=chat_id, text=caption, reply_markup=reply_markup)
         _ACTIVE_SCREENS[chat_id] = sent.message_id
         return sent
 
@@ -64,22 +86,18 @@ async def send_section(target: Message, banner_name: str, caption: str, reply_ma
     await _delete_previous(bot, chat_id, keep_message_id=target.message_id)
     try:
         if target.photo and path.is_file():
-            media = InputMediaPhoto(media=FSInputFile(path), caption=caption)
-            edited = await bot.edit_message_media(
+            edited = await _with_photo(banner_name, path, lambda photo: bot.edit_message_media(
                 chat_id=chat_id, message_id=target.message_id,
-                media=media, reply_markup=reply_markup,
-            )
+                media=InputMediaPhoto(media=photo, caption=caption), reply_markup=reply_markup))
         elif target.photo:
             edited = await bot.edit_message_caption(
                 chat_id=chat_id, message_id=target.message_id,
                 caption=caption, reply_markup=reply_markup,
             )
         elif path.is_file():
-            edited = await bot.edit_message_media(
+            edited = await _with_photo(banner_name, path, lambda photo: bot.edit_message_media(
                 chat_id=chat_id, message_id=target.message_id,
-                media=InputMediaPhoto(media=FSInputFile(path), caption=caption),
-                reply_markup=reply_markup,
-            )
+                media=InputMediaPhoto(media=photo, caption=caption), reply_markup=reply_markup))
         else:
             edited = await bot.edit_message_text(
                 chat_id=chat_id, message_id=target.message_id,
@@ -87,7 +105,7 @@ async def send_section(target: Message, banner_name: str, caption: str, reply_ma
             )
         _ACTIVE_SCREENS[chat_id] = target.message_id
         return edited
-    except TelegramBadRequest as exc:
+    except TelegramBadRequest:
         # For example: a legacy message may be too old or not editable as expected.
         await _delete_previous(bot, chat_id, keep_message_id=target.message_id)
         try:
@@ -95,10 +113,9 @@ async def send_section(target: Message, banner_name: str, caption: str, reply_ma
         except TelegramBadRequest:
             pass
         if path.is_file():
-            sent = await bot.send_photo(chat_id=chat_id, photo=FSInputFile(path),
-                                        caption=caption, reply_markup=reply_markup)
+            sent = await _with_photo(banner_name, path, lambda photo: bot.send_photo(
+                chat_id=chat_id, photo=photo, caption=caption, reply_markup=reply_markup))
         else:
-            sent = await bot.send_message(chat_id=chat_id, text=caption,
-                                          reply_markup=reply_markup)
+            sent = await bot.send_message(chat_id=chat_id, text=caption, reply_markup=reply_markup)
         _ACTIVE_SCREENS[chat_id] = sent.message_id
         return sent

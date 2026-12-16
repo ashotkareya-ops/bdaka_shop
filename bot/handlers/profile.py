@@ -3,10 +3,11 @@ from aiogram.types import Message, CallbackQuery
 from aiogram.filters import Command
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 import hashlib
+from html import escape
 import secrets
 import logging
 from utils.partner_crypto import encrypt_partner_secret
-from datetime import datetime
+from utils.timeutil import utcnow
 from sqlalchemy import text
 from sqlalchemy import select
 from database.models.user import User
@@ -151,8 +152,8 @@ async def profile_from_home(callback: CallbackQuery, session):
 async def profile_privacy(callback: CallbackQuery, session):
     support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
     support_name = support_username(support_url) if support_url else "поддержка не настроена"
-    contact = f"{support_name} — {support_url}" if support_url else "поддержка не настроена"
-    document = PRIVACY_TEXT.replace("{{SUPPORT_CONTACT}}", contact).replace("{{SUPPORT_URL}}", support_url or "поддержка не настроена")
+    contact = f"{escape(support_name)} — {escape(support_url)}" if support_url else "поддержка не настроена"
+    document = PRIVACY_TEXT.replace("{{SUPPORT_CONTACT}}", contact).replace("{{SUPPORT_URL}}", escape(support_url) or "поддержка не настроена")
     await _show_document(callback, document)
 
 
@@ -160,8 +161,8 @@ async def profile_privacy(callback: CallbackQuery, session):
 async def profile_agreement(callback: CallbackQuery, session):
     support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
     support_name = support_username(support_url) if support_url else "поддержка не настроена"
-    contact = f"{support_name} — {support_url}" if support_url else "поддержка не настроена"
-    document = AGREEMENT_TEXT.replace("{{SUPPORT_CONTACT}}", contact).replace("{{SUPPORT_URL}}", support_url or "поддержка не настроена")
+    contact = f"{escape(support_name)} — {escape(support_url)}" if support_url else "поддержка не настроена"
+    document = AGREEMENT_TEXT.replace("{{SUPPORT_CONTACT}}", contact).replace("{{SUPPORT_URL}}", escape(support_url) or "поддержка не настроена")
     await _show_document(callback, document)
 
 
@@ -325,7 +326,7 @@ async def _issue_partner_token(session, telegram_user, rotate: bool) -> str:
     """), {
         "user_id": user.id,
         "name": (telegram_user.full_name or telegram_user.username or f"Partner {telegram_user.id}")[:120],
-        "created_at": datetime.utcnow(),
+        "created_at": utcnow(),
     })
     partner_id = int(partner_result.scalar_one())
 
@@ -339,7 +340,7 @@ async def _issue_partner_token(session, telegram_user, rotate: bool) -> str:
     if active_key is not None and not rotate:
         raise ValueError("У вас уже есть активная пара ключей. Выберите перевыпуск, если Secret Key потерян.")
 
-    now = datetime.utcnow()
+    now = utcnow()
     if rotate:
         await session.execute(text("""
             UPDATE partner_api_keys

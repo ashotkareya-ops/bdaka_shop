@@ -1,3 +1,4 @@
+from html import escape
 from aiogram import Router, F
 from aiogram.types import CallbackQuery
 from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -77,7 +78,7 @@ def legal_keyboard(support_url: str = ""):
 async def show_privacy(callback: CallbackQuery, session):
     support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
     support_name = support_username(support_url) if support_url else "поддержка не настроена"
-    document = PRIVACY_TEXT.replace("{{SUPPORT_LINK}}", f'<a href="{support_url}">{support_name}</a>' if support_url else "поддержка не настроена")
+    document = PRIVACY_TEXT.replace("{{SUPPORT_LINK}}", f'<a href="{escape(support_url)}">{escape(support_name)}</a>' if support_url else "поддержка не настроена")
     await callback.message.answer(document, reply_markup=legal_keyboard(support_url), disable_web_page_preview=True)
     await callback.answer()
 
@@ -86,6 +87,6 @@ async def show_privacy(callback: CallbackQuery, session):
 async def show_agreement(callback: CallbackQuery, session):
     support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
     support_name = support_username(support_url) if support_url else "поддержка не настроена"
-    document = AGREEMENT_TEXT.replace("{{SUPPORT_LINK}}", f'<a href="{support_url}">{support_name}</a>' if support_url else "поддержка не настроена")
+    document = AGREEMENT_TEXT.replace("{{SUPPORT_LINK}}", f'<a href="{escape(support_url)}">{escape(support_name)}</a>' if support_url else "поддержка не настроена")
     await callback.message.answer(document, reply_markup=legal_keyboard(support_url), disable_web_page_preview=True)
     await callback.answer()

@@ -35,24 +35,37 @@ engine = create_async_engine(_DATABASE_URL, **_engine_kwargs)
 SessionLocal = async_sessionmaker(engine, class_=AsyncSession, expire_on_commit=False)
 
 
+def _migrate_existing_installation(sync_conn) -> None:
+    """Lightweight additive migration (create_all() never alters tables that already exist).
+
+    Every step runs once. The old version re-ran "markup 30 -> 0" on EVERY start, which silently
+    erased a 30% markup an admin had chosen on purpose and made products sell at cost.
+    """
+    from sqlalchemy import inspect
+
+    columns = {column["name"] for column in inspect(sync_conn).get_columns("products")}
+    first_upgrade = "manual_price" not in columns
+    if first_upgrade:
+        sync_conn.exec_driver_sql("ALTER TABLE products ADD COLUMN manual_price FLOAT NULL")
+    done = sync_conn.exec_driver_sql(
+        "SELECT 1 FROM shop_settings WHERE key = 'migration_markup_default_zero'"
+    ).first()
+    if done is None:
+        if first_upgrade:
+            # The implicit 30% default was removed; keep explicit non-30 markups untouched.
+            sync_conn.exec_driver_sql(
+                "UPDATE products SET markup_percent = 0 WHERE markup_percent = 30 AND manual_price IS NULL"
+            )
+        sync_conn.exec_driver_sql(
+            "INSERT INTO shop_settings (key, value) VALUES ('migration_markup_default_zero', 'done')"
+        )
+
+
 async def init_db():
     import database.models  # noqa
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
-
-        # Lightweight additive migration for existing installations.
-        # create_all() does not add columns to tables that already exist.
-        def migrate(sync_conn):
-            from sqlalchemy import inspect
-            columns = {column["name"] for column in inspect(sync_conn).get_columns("products")}
-            if "manual_price" not in columns:
-                sync_conn.exec_driver_sql("ALTER TABLE products ADD COLUMN manual_price FLOAT NULL")
-            # Remove the old implicit 30% default from existing products.
-            # Explicit custom markup values other than 30% are preserved.
-            sync_conn.exec_driver_sql(
-                "UPDATE products SET markup_percent = 0 WHERE markup_percent = 30 AND manual_price IS NULL"
-            )
-        await conn.run_sync(migrate)
+        await conn.run_sync(_migrate_existing_installation)
 
 
 async def close_db():

@@ -3,7 +3,7 @@ from aiohttp import web
 from config.settings import settings
 from services.payment_service import (
     verify_callback_headers, process_platega_callback, process_cryptobot_invoice,
-    UnknownTransaction,
+    UnknownTransaction, callback_confirmed_by_api,
 )
 from payments.providers.cryptobot import verify_webhook_signature
 
@@ -27,6 +27,12 @@ def create_payment_app(bot):
         ):
             log.info("Platega webhook: request without transaction id ignored")
             return web.Response(status=200)
+        external_id = str(data.get("transactionId") or data.get("transaction_id") or data.get("id"))
+        if str(data.get("status") or "").upper() == "CONFIRMED" and settings.platega_verify_callback:
+            if await callback_confirmed_by_api(external_id) is False:
+                # Platega itself does not (yet) say CONFIRMED: forged callback or a race. Ask for a retry.
+                log.warning("Platega callback for %s says CONFIRMED but the API disagrees", external_id)
+                raise web.HTTPServiceUnavailable(text="Payment is not confirmed yet")
         try:
             await process_platega_callback(data, bot)
         except UnknownTransaction as exc:
@@ -49,7 +55,7 @@ def create_payment_app(bot):
             raise web.HTTPUnauthorized(text="Unauthorized")
         try:
             update = await request.json()
-            if update.get("update_type") == "invoice_paid":
+            if isinstance(update, dict) and update.get("update_type") == "invoice_paid":
                 await process_cryptobot_invoice(update.get("payload") or {}, bot)
         except ValueError as exc:
             log.warning("Rejected Crypto Pay webhook: %s", exc)
@@ -62,5 +68,8 @@ def create_payment_app(bot):
     app.router.add_post(settings.platega_webhook_path, platega_webhook)
     if settings.crypto_pay_enabled:
         app.router.add_post(settings.crypto_pay_webhook_path, cryptobot_webhook)
-    app.router.add_get("/health", lambda request: web.json_response({"status": "ok"}))
+    async def health(request: web.Request):
+        return web.json_response({"status": "ok"})
+
+    app.router.add_get("/health", health)
     return app

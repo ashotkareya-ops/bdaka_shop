@@ -1,7 +1,6 @@
 import logging
 import math
 import secrets
-from datetime import datetime
 from html import escape
 
 from aiogram import Router, F
@@ -22,6 +21,8 @@ from database.models.product import Product
 from database.models.transaction import Transaction
 from database.models.user import User
 from payments.providers.platega import PlategaClient
+from services import payment_watch
+from utils.timeutil import utcnow
 
 router = Router()
 log = logging.getLogger(__name__)
@@ -395,7 +396,7 @@ async def confirm_stars_order(message: Message, session):
 
     payment.status = "CONFIRMED"
     payment.external_id = successful.telegram_payment_charge_id
-    payment.confirmed_at = datetime.utcnow()
+    payment.confirmed_at = utcnow()
     order.status = OrderStatus.PAID.value
     await session.commit()
 
@@ -436,6 +437,7 @@ async def create_platega_order(callback: CallbackQuery, session, product_id: int
         payment.payment_url = invoice["url"]
         payment.status = "PENDING"
         await session.commit()
+        payment_watch.watch("platega", payment.external_id)
     except Exception:
         log.exception("Could not create Platega invoice for order_id=%s", order.id)
         order.status = OrderStatus.FAILED.value
@@ -581,6 +583,7 @@ async def create_crypto_order(callback: CallbackQuery, session, product_id: int,
         payment.payment_url = str(pay_url)
         payment.status = "PENDING"
         await session.commit()
+        payment_watch.watch("cryptobot", payment.external_id)
     except Exception:
         log.exception("Could not create Crypto Pay invoice for order_id=%s", order.id)
         order.status = OrderStatus.FAILED.value
@@ -624,7 +627,7 @@ async def create_balance_order(callback: CallbackQuery, session, product_id: int
         return
 
     order = _new_order(user, product, quantity, use_supplier, OrderStatus.PAID.value)
-    user.balance = float(user.balance) - total_price
+    user.balance = round(float(user.balance) - total_price, 2)
     session.add(order)
     await session.flush()
     session.add(Transaction(

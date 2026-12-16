@@ -749,7 +749,7 @@ async def set_product_description(message: Message, state: FSMContext, session):
     await state.set_state(DescriptionStates.waiting_for_description)
     await state.update_data(description_product_id=product_id)
     await message.answer(
-        f"Отправь новое описание для товара «{product.name}».\n"
+        f"Отправь новое описание для товара «{escape(product.name)}».\n"
         "Можно отправить несколько абзацев. Чтобы автоматически показывать актуальную цену внутри описания, используй {{price}} (или {{price_rub}}); валюту — {{currency}}.\n"
         "Например: 💰 Стоимость: {{price}} {{currency}}\n"
         "Чтобы удалить описание, отправь /clear. Для отмены — /cancel."
@@ -780,7 +780,7 @@ async def clear_product_description(message: Message, state: FSMContext, session
     await session.commit()
     await _refresh_description_menu(message.bot, data, session)
     await state.clear()
-    await message.answer(f"Описание товара «{product.name}» очищено.")
+    await message.answer(f"Описание товара «{escape(product.name)}» очищено.")
 
 
 async def _refresh_description_menu(bot, state_data, session):
@@ -828,7 +828,7 @@ async def save_product_description(message: Message, state: FSMContext, session)
     await _refresh_description_menu(message.bot, data, session)
     await state.clear()
     await message.answer(
-        f"✅ Описание сохранено для товара «{product.name}».\n"
+        f"✅ Описание сохранено для товара «{escape(product.name)}».\n"
         "Оно будет показываться в карточке товара, но не на экране оплаты."
     )
 
@@ -845,7 +845,7 @@ async def list_products(message: Message, session):
     lines = ["<b>Товары в базе:</b>"]
     for product in rows[:50]:
         lines.append(
-            f"ID: <code>{product.id}</code> — {product.name} "
+            f"ID: <code>{product.id}</code> — {escape(product.name)} "
             f"({product.price:.2f} ₽; {'активен' if product.is_active else 'выключен'})"
         )
     await message.answer("\n".join(lines))
@@ -895,7 +895,7 @@ async def add_key(message: Message, session):
         log.exception("Failed to add digital key for product_id=%s", product_id)
         await message.answer("Не удалось сохранить CDK из-за ошибки базы. Проверь журнал бота.")
         return
-    await message.answer(f"CDK успешно добавлен на склад товара «{product.name}» (ID: {product.id}).")
+    await message.answer(f"CDK успешно добавлен на склад товара «{escape(product.name)}» (ID: {product.id}).")
 
 @router.message(Command("credit"))
 async def credit_user(message: Message, session):
@@ -914,7 +914,7 @@ async def credit_user(message: Message, session):
     if not user:
         await message.answer("Пользователь не найден.")
         return
-    user.balance += amount
+    user.balance = round(float(user.balance) + amount, 2)
     session.add(Transaction(user_id=user.id, amount=amount, type="TOPUP",
                             description="Пополнение баланса администратором"))
     await session.commit()
@@ -948,7 +948,7 @@ async def link_supplier(message: Message, session):
     product.supplier_product_id = supplier_id
     await session.commit()
     await message.answer(
-        f"Товар {product.name} связан с Sandromania product_id={supplier_id}. "
+        f"Товар {escape(product.name)} связан с Sandromania product_id={supplier_id}. "
         "При отсутствии локального CDK бот сможет запросить закупку у поставщика."
     )
 
@@ -992,7 +992,7 @@ async def set_retail_price(message: Message, session):
     active_label = "активен" if product.is_active else "выключен"
     await session.commit()
     await message.answer(
-        f"Розничная цена товара «{product.name}» установлена: {price:.2f} ₽. "
+        f"Розничная цена товара «{escape(product.name)}» установлена: {price:.2f} ₽. "
         f"Статус товара не изменён: {active_label}.{note}"
     )
 
@@ -1194,7 +1194,7 @@ async def admin_description_edit(callback: CallbackQuery, state: FSMContext, ses
         description_menu_message_id=callback.message.message_id,
     )
     await callback.message.answer(
-        f"📝 <b>{product.name}</b>\n"
+        f"📝 <b>{escape(product.name)}</b>\n"
         "Отправь новое описание следующим сообщением. Можно использовать эмодзи и переносы строк.\n"
         "Ссылки вида https://example.com автоматически станут кликабельными.\n"
         "Для динамической цены используй {{price}} (или {{price_rub}}), для валюты — {{currency}}.\n"
@@ -1277,7 +1277,7 @@ async def admin_product_manage(callback: CallbackQuery, session):
         select(func.count(Order.id)).where(Order.product_id == product_id)
     )
     await callback.message.edit_text(
-        f"<b>📦 {product.name}</b>\n"
+        f"<b>📦 {escape(product.name)}</b>\n"
         f"ID: <code>{product.id}</code>\n"
         f"Цена: {product.price:.2f} ₽\n"
         f"Тип цены: {'✏️ Установлена вручную' if product.manual_price is not None else '🔄 Автоматическая'}\n"
@@ -1416,7 +1416,7 @@ async def admin_product_toggle(callback: CallbackQuery, session):
     # Refresh before showing updated state.
     await session.refresh(product)
     await callback.message.edit_text(
-        f"<b>📦 {product.name}</b>\n"
+        f"<b>📦 {escape(product.name)}</b>\n"
         f"Статус изменён: {'🟢 Активен в каталоге' if turn_on else '⚫ Отключён от каталога'}.\n\n"
         "Изменение сохранено в базе данных.",
         reply_markup=_product_actions_keyboard(product),
@@ -1451,7 +1451,7 @@ async def admin_product_delete_confirm(callback: CallbackQuery, session):
     kb.adjust(1)
     await callback.message.edit_text(
         f"⚠️ <b>Полное удаление товара</b>\n\n"
-        f"Товар: <b>{product.name}</b> (ID {product.id})\n"
+        f"Товар: <b>{escape(product.name)}</b> (ID {product.id})\n"
         f"Будут удалены CDK-записи: <b>{keys_count}</b>\n"
         f"Будут удалены заказы: <b>{orders_count}</b>\n"
         "Также будут удалены связанные платежи этих заказов.\n\n"
@@ -1584,7 +1584,7 @@ async def admin_markup_delta(callback: CallbackQuery, session):
         return
     automatic_rows = [p for p in rows if p.manual_price is None]
     samples = [
-        f"• {p.name[:45]}: {p.supplier_cost:.2f} ₽ → {p.supplier_cost * (1 + markup / 100):.2f} ₽"
+        f"• {escape(p.name[:45])}: {p.supplier_cost:.2f} ₽ → {p.supplier_cost * (1 + markup / 100):.2f} ₽"
         for p in automatic_rows[:5]
     ]
     await callback.message.edit_text(
@@ -1635,7 +1635,7 @@ async def admin_markup_custom_value(message: Message, state: FSMContext, session
         return
     automatic_rows = [p for p in rows if p.manual_price is None]
     samples = [
-        f"• {p.name[:45]}: {p.supplier_cost:.2f} ₽ → {p.supplier_cost * (1 + markup / 100):.2f} ₽"
+        f"• {escape(p.name[:45])}: {p.supplier_cost:.2f} ₽ → {p.supplier_cost * (1 + markup / 100):.2f} ₽"
         for p in automatic_rows[:5]
     ]
     await message.answer(

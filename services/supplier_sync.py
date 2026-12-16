@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import logging
 import time
-from datetime import datetime
 from typing import Any
 
 from sqlalchemy import select
@@ -12,6 +11,7 @@ from database.models.category import Category
 from database.models.product import Product
 from config.settings import settings
 from suppliers.sandromania.client import SandromaniaClient
+from utils.timeutil import utcnow
 
 log = logging.getLogger(__name__)
 
@@ -141,7 +141,16 @@ async def sync_sandromania_catalog(session: AsyncSession) -> dict:
         return {"received": 0, "created": 0, "updated": 0, "skipped": 0, "unavailable": 0}
 
     created = updated = skipped = unavailable = 0
-    now = datetime.utcnow()
+    now = utcnow()
+
+    # Load everything once instead of running two queries for every supplier product.
+    categories = {c.name: c for c in (await session.scalars(select(Category))).all()}
+    existing = {
+        str(p.supplier_product_id): p
+        for p in (await session.scalars(
+            select(Product).where(Product.supplier_name == "sandromania")
+        )).all()
+    }
 
     for raw in rows:
         item = _normalize(raw)
@@ -149,20 +158,14 @@ async def sync_sandromania_catalog(session: AsyncSession) -> dict:
             skipped += 1
             continue
 
-        category = await session.scalar(
-            select(Category).where(Category.name == item["category_name"])
-        )
+        category = categories.get(item["category_name"])
         if category is None:
             category = Category(name=item["category_name"], is_active=True)
             session.add(category)
             await session.flush()
+            categories[category.name] = category
 
-        product = await session.scalar(
-            select(Product).where(
-                Product.supplier_name == "sandromania",
-                Product.supplier_product_id == item["supplier_product_id"],
-            )
-        )
+        product = existing.get(str(item["supplier_product_id"]))
         if product is None:
             # Do not silently sell at supplier cost. New imports start inactive
             # until the admin sets a retail price with /setprice.
@@ -182,6 +185,7 @@ async def sync_sandromania_catalog(session: AsyncSession) -> dict:
                 supplier_synced_at=now,
             )
             session.add(product)
+            existing[str(item["supplier_product_id"])] = product
             created += 1
         else:
             product.category_id = category.id
@@ -226,13 +230,13 @@ async def refresh_supplier_product_stock(session: AsyncSession, product: Product
                 product.price = round(item["supplier_cost"] * (1 + _markup(product) / 100), 2)
             product.supplier_stock = item["supplier_stock"]
             product.supplier_available = item["supplier_available"]
-            product.supplier_synced_at = datetime.utcnow()
+            product.supplier_synced_at = utcnow()
             await session.commit()
             return item
     # A mapped product missing from the current provider feed is treated as unavailable.
     product.supplier_available = False
     product.supplier_stock = 0
-    product.supplier_synced_at = datetime.utcnow()
+    product.supplier_synced_at = utcnow()
     await session.commit()
     return None
 

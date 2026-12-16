@@ -9,7 +9,7 @@ os.environ.update({
     "BOT_TOKEN": "123456:TEST", "ADMIN_IDS": "1",
     "DATABASE_URL": f"sqlite+aiosqlite:///{_TMP}/test.db",
     "PLATEGA_MERCHANT_ID": "merchant-test", "PLATEGA_SECRET": "secret-test",
-    "CURRENCY": "RUB",
+    "CURRENCY": "RUB", "PLATEGA_VERIFY_CALLBACK": "false",
 })
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 

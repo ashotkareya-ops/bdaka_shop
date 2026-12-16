@@ -1,3 +1,5 @@
+from html import escape
+
 from aiogram import Router, F
 from aiogram.types import CallbackQuery, Message
 from aiogram.filters import Command
@@ -29,7 +31,7 @@ async def transactions(callback: CallbackQuery, session):
     else:
         lines = ["💸 <b>ИСТОРИЯ ОПЕРАЦИЙ</b>", "━━━━━━━━━━━━━━━━━━"]
         for row in rows:
-            lines.append(f"{row.amount:+.2f} ₽ — {row.description}")
+            lines.append(f"{row.amount:+.2f} ₽ — {escape(row.description)}")
         text = "\n".join(lines)
     await send_section(callback.message, "operations.png", text, reply_markup=kb.as_markup())
     await callback.answer()
@@ -54,6 +56,6 @@ async def transactions_command(message: Message, session):
     else:
         lines = ["💸 <b>ИСТОРИЯ ОПЕРАЦИЙ</b>", "━━━━━━━━━━━━━━━━━━"]
         for row in rows:
-            lines.append(f"{row.amount:+.2f} ₽ — {row.description}")
+            lines.append(f"{row.amount:+.2f} ₽ — {escape(row.description)}")
         text = "\n".join(lines)
     await send_section(message, "operations.png", text, reply_markup=kb.as_markup())
