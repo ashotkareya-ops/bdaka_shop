@@ -59,7 +59,7 @@ async def purchases(callback: CallbackQuery, session):
             "📦 <b>МОИ ПОКУПКИ</b>\n\n"
             "Выберите заказ, чтобы открыть чек, ссылку или код активации."
         )
-    await send_section(callback.message, "orders.png", text, reply_markup=kb.as_markup())
+    await send_section(callback.message, "orders.webp", text, reply_markup=kb.as_markup())
     await callback.answer()
 
 
@@ -94,7 +94,7 @@ async def purchases_command(message: Message, session):
         "📦 <b>МОИ ПОКУПКИ</b>\n\nВыберите заказ, чтобы открыть его данные."
         if rows else "📦 <b>МОИ ПОКУПКИ</b>\n\nПокупок пока нет."
     )
-    await send_section(message, "orders.png", text, reply_markup=kb.as_markup())
+    await send_section(message, "orders.webp", text, reply_markup=kb.as_markup())
 
 
 @router.callback_query(F.data.startswith("order:open:"))

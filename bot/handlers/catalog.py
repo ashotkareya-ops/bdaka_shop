@@ -29,7 +29,7 @@ async def _show_catalog(target, session, edit=False):
     else:
         text = "🛍 <b>BDAKA SHOP · КАТАЛОГ</b>\n\nПока нет опубликованных товаров."
     # Фото-сообщение нельзя заменить через edit_text, поэтому отправляем новый экран.
-    await send_section(target, "catalog.png", text, reply_markup=categories_keyboard(categories))
+    await send_section(target, "catalog.webp", text, reply_markup=categories_keyboard(categories))
 
 @router.message(Command("catalog"))
 @router.message(F.text.in_({"🛍 Каталог", "📦 Каталог"}))

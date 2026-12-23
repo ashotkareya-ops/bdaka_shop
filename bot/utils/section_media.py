@@ -11,16 +11,16 @@ _ACTIVE_SCREENS: dict[int, int] = {}
 def product_banner(product) -> str:
     name = str(getattr(product, "name", "")).casefold()
     rules = (
-        (("claude",), "claude.png"),
-        (("gemini",), "gemini.png"),
-        (("capcut", "cap cut"), "capcut.png"),
-        (("chatgpt", "chat gpt", "чат гпт"), "chatgpt.png"),
-        (("adobe", "photoshop", "premiere", "acrobat"), "adobe.png"),
+        (("claude",), "claude.webp"),
+        (("gemini",), "gemini.webp"),
+        (("capcut", "cap cut"), "capcut.webp"),
+        (("chatgpt", "chat gpt", "чат гпт"), "chatgpt.webp"),
+        (("adobe", "photoshop", "premiere", "acrobat"), "adobe.webp"),
     )
     for needles, filename in rules:
         if any(word in name for word in needles):
             return filename
-    return "catalog.png"
+    return "catalog.webp"
 
 async def _delete_previous(bot, chat_id: int, keep_message_id: int | None = None):
     previous_id = _ACTIVE_SCREENS.get(chat_id)

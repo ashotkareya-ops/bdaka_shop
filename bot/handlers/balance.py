@@ -143,7 +143,7 @@ async def _create_platega_topup(message: Message, session, telegram_id: int, amo
 async def _show_topup_methods(target):
     await send_section(
         target,
-        "wallet.png",
+        "wallet.webp",
         "💳 <b>ПОПОЛНЕНИЕ БАЛАНСА</b>\n\n"
         "Выберите способ пополнения внутреннего баланса. Для покупок цифровых товаров "
         "внутри Telegram используйте Telegram Stars в соответствии с правилами платформы.",
@@ -172,7 +172,7 @@ async def choose_stars_method(callback: CallbackQuery):
     _PENDING_TOPUP.add(callback.from_user.id)
     await send_section(
         callback.message,
-        "wallet.png",
+        "wallet.webp",
         "⭐ <b>TELEGRAM STARS</b>\n\n"
         f"Курс: 1 Star = {RUB_PER_STAR:.2f} ₽.\n"
         "Выберите сумму кнопкой ниже или просто напишите нужную сумму в чат (например, <code>750</code>).\n\n"
@@ -188,7 +188,7 @@ async def choose_sbp_method(callback: CallbackQuery):
     _PENDING_SBP.add(callback.from_user.id)
     await send_section(
         callback.message,
-        "wallet.png",
+        "wallet.webp",
         "🏦 <b>ПОПОЛНЕНИЕ ЧЕРЕЗ СБП</b>\n\n"
         "Выберите сумму кнопкой ниже или напишите её прямо в чат, например <code>750</code>.\n"
         f"Минимум — <b>{MIN_TOPUP_AMOUNT} ₽</b>, максимум за одну операцию — <b>{MAX_TOPUP_AMOUNT:,} ₽</b>.\n\n".replace(",", " ")
@@ -211,7 +211,7 @@ async def choose_sbp_amount(callback: CallbackQuery):
         return
     await send_section(
         callback.message,
-        "wallet.png",
+        "wallet.webp",
         "🧾 <b>ПОДТВЕРЖДЕНИЕ ПОПОЛНЕНИЯ</b>\n\n"
         f"Способ оплаты: <b>СБП</b>\nСумма: <b>{amount:,} ₽</b>\n\n".replace(",", " ")
         + "Нажмите кнопку ниже, чтобы перейти к оплате.",
@@ -275,7 +275,7 @@ async def choose_platega_topup(callback: CallbackQuery):
     _PENDING_SBP.discard(callback.from_user.id)
     _PENDING_PLATEGA_TOPUP.discard(callback.from_user.id)
     await send_section(
-        callback.message, "wallet.png",
+        callback.message, "wallet.webp",
         "🏦 <b>ПОПОЛНЕНИЕ ЧЕРЕЗ PLATEGA</b>\n\n"
         f"Введите сумму от {MIN_TOPUP_AMOUNT} до {MAX_TOPUP_AMOUNT} ₽ или выберите готовую.",
         reply_markup=platega_topup_amount_keyboard(),
@@ -499,7 +499,7 @@ async def back_to_profile(callback: CallbackQuery, session):
     if user:
         await send_section(
             callback.message,
-            "profile.png",
+            "profile.webp",
             f"👤 <b>Профиль</b>\n\nID: <code>{user.telegram_id}</code>\n"
             f"Баланс: <b>{user.balance:.2f} ₽</b>\nПокупок: {user.purchase_count}",
             reply_markup=await profile_keyboard(session),
@@ -604,7 +604,7 @@ async def choose_crypto_method(callback: CallbackQuery, session):
     rate = await get_usd_rub_rate(session)
     await send_section(
         callback.message,
-        "wallet.png",
+        "wallet.webp",
         "🪙 <b>CRYPTO BOT (USDT)</b>\n\n"
         "Оплата принимается в USD/USDT. Баланс магазина всегда ведётся в рублях.\n"
         f"Текущий курс магазина: <b>1 USD = {rate:.2f} ₽</b>.\n"

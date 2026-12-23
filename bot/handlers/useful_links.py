@@ -40,7 +40,7 @@ def back_keyboard(*, external_url: str | None = None, external_label: str = "О�
 async def show_links(target):
     await send_section(
         target,
-        "links.png",
+        "links.webp",
         "🔗 <b>ПОЛЕЗНЫЕ ССЫЛКИ</b>\n\n"
         "Гарантии, поддержка, отзывы, правила и канал магазина.",
         reply_markup=links_keyboard(),
@@ -56,7 +56,7 @@ async def show_guarantees(target, session):
         "Мы работаем с цифровыми товарами, которые магазин имеет право продавать."
     )
     support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
-    await send_section(target, "rules.png", text, reply_markup=back_keyboard(
+    await send_section(target, "rules.webp", text, reply_markup=back_keyboard(
         external_url=support_url, external_label="🎧 Связаться с поддержкой"
     ))
 
@@ -68,7 +68,7 @@ async def show_support(target, session):
         "Сразу укажите номер заказа и кратко опишите проблему."
     )
     support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
-    await send_section(target, "support.png", text, reply_markup=back_keyboard(
+    await send_section(target, "support.webp", text, reply_markup=back_keyboard(
         external_url=support_url, external_label="🎧 Написать в поддержку"
     ))
 
@@ -78,7 +78,7 @@ async def show_reviews(target):
         "⭐ <b>ОТЗЫВЫ И ПОКУПКИ</b>\n\n"
         "Отзывы покупателей и журнал событий магазина публикуются в отдельном Telegram-канале."
     )
-    await send_section(target, "reviews.png", text, reply_markup=back_keyboard(
+    await send_section(target, "reviews.webp", text, reply_markup=back_keyboard(
         external_url=settings.shop_reviews_url,
         external_label="⭐ Открыть отзывы",
     ))
@@ -94,7 +94,7 @@ async def show_rules(target, session):
         "Замена рассматривается при подтверждённой проблеме с выданным товаром."
     )
     support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
-    await send_section(target, "rules.png", text, reply_markup=back_keyboard(
+    await send_section(target, "rules.webp", text, reply_markup=back_keyboard(
         external_url=support_url, external_label="🎧 Вопрос по правилам"
     ))
 
@@ -104,7 +104,7 @@ async def show_channel(target):
         "📢 <b>КАНАЛ МАГАЗИНА</b>\n\n"
         "В канале публикуются новости магазина, наличие товаров, обновления и акции."
     )
-    await send_section(target, "links.png", text, reply_markup=back_keyboard(
+    await send_section(target, "links.webp", text, reply_markup=back_keyboard(
         external_url=settings.shop_news_url,
         external_label="📢 Открыть новости магазина",
     ))

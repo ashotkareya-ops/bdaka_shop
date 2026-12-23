@@ -18,7 +18,7 @@ router = Router()
 log = logging.getLogger(__name__)
 
 PROJECT_ROOT = Path(__file__).resolve().parents[2]
-SUBSCRIPTION_BANNER = PROJECT_ROOT / "assets" / "banners" / "home.png"
+SUBSCRIPTION_BANNER = PROJECT_ROOT / "assets" / "banners" / "home.webp"
 
 
 async def subscription_keyboard(session, missing: list[str] | None = None, start_payload: str | None = None):
@@ -102,7 +102,7 @@ async def show_main_menu(target, user_name: str = "покупатель"):
         "<i>Выберите нужный раздел в меню ниже</i>"
     )
     await send_section(
-        target, "home.png", text,
+        target, "home.webp", text,
         reply_markup=main_menu(),
     )
 

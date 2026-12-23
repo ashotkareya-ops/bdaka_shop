@@ -113,31 +113,31 @@ async def test_flood_control_limits_users_but_never_payments_or_admins():
 # ---- banner upload happens once, then the cached file_id is used ----
 async def test_banner_is_uploaded_once_then_file_id_is_reused(monkeypatch, tmp_path):
     monkeypatch.setattr(section_media, "_FILE_IDS", {})
-    path = tmp_path / "b.png"
-    path.write_bytes(b"png")
+    path = tmp_path / "b.webp"
+    path.write_bytes(b"webp")
     sent = []
 
     async def call(photo):
         sent.append(photo)
         return SimpleNamespace(photo=[SimpleNamespace(file_id="TG-FILE-ID")])
 
-    await section_media._with_photo("b.png", path, call)
-    await section_media._with_photo("b.png", path, call)
+    await section_media._with_photo("b.webp", path, call)
+    await section_media._with_photo("b.webp", path, call)
     assert type(sent[0]).__name__ == "FSInputFile" and sent[1:] == ["TG-FILE-ID"]
 
 
 async def test_stale_file_id_falls_back_to_fresh_upload(monkeypatch, tmp_path):
-    monkeypatch.setattr(section_media, "_FILE_IDS", {"b.png": "STALE"})
-    path = tmp_path / "b.png"
-    path.write_bytes(b"png")
+    monkeypatch.setattr(section_media, "_FILE_IDS", {"b.webp": "STALE"})
+    path = tmp_path / "b.webp"
+    path.write_bytes(b"webp")
 
     async def call(photo):
         if photo == "STALE":
             raise TelegramBadRequest(method=SimpleNamespace(), message="Bad Request: wrong file identifier")
         return SimpleNamespace(photo=[SimpleNamespace(file_id="NEW")])
 
-    await section_media._with_photo("b.png", path, call)
-    assert section_media._FILE_IDS["b.png"] == "NEW"
+    await section_media._with_photo("b.webp", path, call)
+    assert section_media._FILE_IDS["b.webp"] == "NEW"
 
 
 # ---- money & catalog sync ----

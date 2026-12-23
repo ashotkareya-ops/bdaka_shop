@@ -98,7 +98,7 @@ async def _send_profile(target, user, session):
         f"🛍 Покупок: <b>{user.purchase_count}</b>\n\n"
         "Выберите нужный раздел:"
     )
-    await send_section(target, "profile.png", text, reply_markup=await profile_keyboard(session))
+    await send_section(target, "profile.webp", text, reply_markup=await profile_keyboard(session))
 
 
 def _document_keyboard():
