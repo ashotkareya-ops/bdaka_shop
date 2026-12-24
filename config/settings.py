@@ -27,7 +27,9 @@ class Settings(BaseSettings):
     api_public_url: str = Field(default="", alias="API_PUBLIC_URL")
     sandromania_poll_attempts: int = 8
     sandromania_poll_interval: float = 2.0
-    supplier_sync_interval_seconds: int = Field(default=14400, alias="SUPPLIER_SYNC_INTERVAL_SECONDS")
+    # False keeps newly imported items hidden until an administrator enables them.
+    supplier_auto_publish: bool = Field(default=True, alias="SUPPLIER_AUTO_PUBLISH")
+    supplier_sync_interval_seconds: int = Field(default=14400, ge=60, alias="SUPPLIER_SYNC_INTERVAL_SECONDS")
 
     platega_base_url: str = "https://api.payplatform.cc"
     platega_merchant_id: str = ""

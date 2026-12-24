@@ -167,14 +167,18 @@ async def sync_sandromania_catalog(session: AsyncSession) -> dict:
 
         product = existing.get(str(item["supplier_product_id"]))
         if product is None:
-            # Do not silently sell at supplier cost. New imports start inactive
-            # until the admin sets a retail price with /setprice.
+            # Publication policy only applies to new products. Subsequent syncs
+            # preserve the administrator's visibility and manual price choices.
             product = Product(
                 category_id=category.id,
                 name=item["name"],
                 price=round(item["supplier_cost"], 2) if item["supplier_cost"] is not None else 0.0,
                 description=item["description"],
-                is_active=bool(item["supplier_available"] and item["supplier_stock"] and item["supplier_stock"] > 0 and item["supplier_cost"] is not None),
+                is_active=bool(
+                    settings.supplier_auto_publish and item["supplier_available"]
+                    and item["supplier_stock"] and item["supplier_stock"] > 0
+                    and item["supplier_cost"] is not None
+                ),
                 markup_percent=0.0,
                 manual_price=None,
                 supplier_name="sandromania",

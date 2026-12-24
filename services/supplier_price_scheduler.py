@@ -6,11 +6,10 @@ from database.engine import SessionLocal
 from services.supplier_sync import sync_sandromania_catalog
 
 log = logging.getLogger(__name__)
-SYNC_INTERVAL_SECONDS = 4 * 60 * 60
 
 
 async def supplier_price_sync_loop():
-    """Sync supplier retail prices and stock on startup and every four hours."""
+    """Sync supplier retail prices and stock on startup and at the configured interval."""
     while True:
         if settings.sandromania_enabled:
             try:
@@ -30,4 +29,4 @@ async def supplier_price_sync_loop():
         else:
             log.info("Sandromania price sync skipped: API credentials are not configured")
 
-        await asyncio.sleep(SYNC_INTERVAL_SECONDS)
+        await asyncio.sleep(settings.supplier_sync_interval_seconds)

@@ -32,6 +32,19 @@ async def get_shop_setting(session, key: str) -> str:
     cached = _CACHE.get(key)
     if cached and cached[0] > now:
         value = cached[1]
+    elif key in DEFAULTS:
+        # The subscription gate and profile read several of the same settings together.
+        # Only load the small fixed set of public settings, never arbitrary keys.
+        missing = [k for k in DEFAULTS if _CACHE.get(k, (0.0, None))[0] <= now]
+        rows = await session.execute(
+            select(ShopSetting.key, ShopSetting.value).where(ShopSetting.key.in_(missing))
+        )
+        values = dict(rows.all())
+        for name in missing:
+            # Do not clobber a more recent administrative edit while awaiting SQL.
+            if _CACHE.get(name, (0.0, None))[0] <= now:
+                _CACHE[name] = (now + _CACHE_TTL, values.get(name))
+        value = _CACHE[key][1]
     else:
         value = await session.scalar(select(ShopSetting.value).where(ShopSetting.key == key))
         _CACHE[key] = (now + _CACHE_TTL, value)

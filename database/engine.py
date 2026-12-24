@@ -43,7 +43,13 @@ def _migrate_existing_installation(sync_conn) -> None:
     """
     from sqlalchemy import inspect
 
-    columns = {column["name"] for column in inspect(sync_conn).get_columns("products")}
+    inspector = inspect(sync_conn)
+    order_columns = {column["name"] for column in inspector.get_columns("orders")}
+    if "quantity" not in order_columns:
+        # Existing orders predate multiple-key delivery. Each represented one unit.
+        sync_conn.exec_driver_sql("ALTER TABLE orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1")
+
+    columns = {column["name"] for column in inspector.get_columns("products")}
     first_upgrade = "manual_price" not in columns
     if first_upgrade:
         sync_conn.exec_driver_sql("ALTER TABLE products ADD COLUMN manual_price FLOAT NULL")

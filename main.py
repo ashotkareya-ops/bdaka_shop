@@ -46,7 +46,7 @@ async def main():
         if settings.sandromania_enabled:
             from services.supplier_price_scheduler import supplier_price_sync_loop
             tasks.append(asyncio.create_task(supplier_price_sync_loop()))
-            log.info("Sandromania retail price sync started (every 4 hours)")
+            log.info("Sandromania retail price sync started (every %ss)", settings.supplier_sync_interval_seconds)
 
         from services.partner_order_worker import partner_order_worker
         tasks.append(asyncio.create_task(partner_order_worker(bot)))

@@ -100,7 +100,11 @@ async def partner_order_worker(bot, poll_interval: float | None = None):
         try:
             if await _jobs_table_exists():
                 break
-            log.warning("partner_order_jobs table not found; partner worker is idle (rechecking in 30 min)")
+            log.warning(
+                "No partner_order_jobs table. Partner worker stopped. "
+                "Apply the partner API migrations and restart the bot to enable it."
+            )
+            return
         except asyncio.CancelledError:
             raise
         except Exception:
@@ -139,4 +143,6 @@ async def partner_order_worker(bot, poll_interval: float | None = None):
         except Exception:
             failures += 1
             log.exception("Partner order worker cycle failed")
-            await asyncio.sleep(min(60.0, poll_interval * (2 ** min(failures, 5))))
+            # A persistent database error should not keep Neon awake once a minute.
+            # This changes the delay for fetching the next job, never retries a purchase.
+            await asyncio.sleep(min(max(idle_interval, 600.0), poll_interval * 2 ** min(failures, 12)))
