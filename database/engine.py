@@ -50,6 +50,22 @@ def _migrate_existing_installation(sync_conn) -> None:
         sync_conn.exec_driver_sql("ALTER TABLE orders ADD COLUMN quantity INTEGER NOT NULL DEFAULT 1")
 
     columns = {column["name"] for column in inspector.get_columns("products")}
+    # Older installs and other clients may still insert rows without these columns.
+    for name, definition in (
+        ("catalog_position", "INTEGER NULL"),
+        ("category_locked", "BOOLEAN NOT NULL DEFAULT FALSE"),
+        ("activation_prompt", "TEXT NULL"),
+        ("activation_stars_only", "BOOLEAN NOT NULL DEFAULT TRUE"),
+    ):
+        if name not in columns:
+            sync_conn.exec_driver_sql(f"ALTER TABLE products ADD COLUMN {name} {definition}")
+    for name, definition in (
+        ("recipient_username", "VARCHAR(32) NULL"),
+        ("activation_title", "VARCHAR(180) NULL"),
+        ("activation_by", "BIGINT NULL"),
+    ):
+        if name not in order_columns:
+            sync_conn.exec_driver_sql(f"ALTER TABLE orders ADD COLUMN {name} {definition}")
     first_upgrade = "manual_price" not in columns
     if first_upgrade:
         sync_conn.exec_driver_sql("ALTER TABLE products ADD COLUMN manual_price FLOAT NULL")

@@ -12,6 +12,7 @@ BUYER_COMMANDS = [
     BotCommand(command="purchases", description="Мои покупки и заказы"),
     BotCommand(command="transactions", description="История операций"),
     BotCommand(command="links", description="Полезные ссылки и поддержка"),
+    BotCommand(command="paysupport", description="Помощь с оплатой"),
     BotCommand(command="cancel", description="Отменить текущее действие"),
     BotCommand(command="help", description="Список команд покупателя"),
 ]

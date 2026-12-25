@@ -5,6 +5,7 @@ from aiogram.methods import SendMessage, SendPhoto, SendDocument, SendVideo, Sen
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton
 from bot.handlers import setup_routers
 from bot.handlers.errors import on_error
+from bot.middlewares.wizards import WizardNavigation
 from bot.middlewares.flood import MessageFloodMiddleware
 from bot.middlewares.subscription import SubscriptionMiddleware
 from bot.middlewares.throttling import CallbackThrottlingMiddleware
@@ -43,8 +44,11 @@ def create_bot():
 def create_dispatcher():
     dp = Dispatcher()
     dp.update.middleware(DatabaseMiddleware())
+    # Count an update once even if multiple handlers decline it with SkipHandler.
+    dp.message.outer_middleware(MessageFloodMiddleware())
+    dp.message.outer_middleware(WizardNavigation())
+    dp.callback_query.outer_middleware(WizardNavigation())
     dp.callback_query.middleware(CallbackThrottlingMiddleware())
-    dp.message.middleware(MessageFloodMiddleware())
     subscription_middleware = SubscriptionMiddleware()
     dp.message.middleware(subscription_middleware)
     dp.callback_query.middleware(subscription_middleware)

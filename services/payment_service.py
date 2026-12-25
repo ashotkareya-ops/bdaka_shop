@@ -15,7 +15,7 @@ from config.constants import OrderStatus
 from config.settings import settings
 from suppliers.sandromania.client import SandromaniaClient
 from services.order_delivery import send_order_delivery
-from services.review_publisher import publish_purchase_notice
+from services.review_publisher import publish_purchase_notice, queue_notice, resume_pending_notices
 from utils.timeutil import utcnow
 
 log = logging.getLogger(__name__)
@@ -176,7 +176,7 @@ async def _process_platega_callback(data: dict, bot):
             if order.status in (OrderStatus.PENDING.value, OrderStatus.CANCELLED.value):
                 order.status = OrderStatus.PAID.value
             await session.commit()
-            if not was_confirmed:
+            if not was_confirmed and not order.recipient_username:
                 await _safe_send(bot, telegram_id,
                                  f"✅ Оплата заказа <b>#{order.id}</b> получена. Готовим товар…")
             await fulfill_paid_order(order.id, bot)
@@ -263,6 +263,10 @@ async def fulfill_paid_order(order_id: int, bot, send_telegram_delivery: bool = 
             log.error("Paid order %s missing product or user", order_id)
             return
         telegram_id = user.telegram_id
+        if order.recipient_username:
+            from services.activations import queue_paid
+            await queue_paid(session, order, user, bot)
+            return
         quantity = order.quantity or 1
         keys = (await session.scalars(
             select(DigitalKey).where(
@@ -274,6 +278,7 @@ async def fulfill_paid_order(order_id: int, bot, send_telegram_delivery: bool = 
                 key.status = "SOLD"
                 key.order_id = order.id
             order.status = OrderStatus.COMPLETED.value
+            await queue_notice(session, order, product)
             user.purchase_count += 1
             await session.commit()
             if send_telegram_delivery:
@@ -333,6 +338,7 @@ async def fulfill_paid_order(order_id: int, bot, send_telegram_delivery: bool = 
                     session.add(DigitalKey(product_id=order.product_id, order_id=order.id,
                                            code=delivery, status="SOLD"))
                 order.status = OrderStatus.COMPLETED.value
+                await queue_notice(session, order, product)
                 user = await session.get(User, order.user_id)
                 if user:
                     user.purchase_count += 1
@@ -404,6 +410,8 @@ async def process_cryptobot_invoice(invoice: dict, bot) -> str:
             # Never trust the status alone: the invoice must be ours and for the exact amount.
             if str(invoice.get("payload") or "") != (payment.payload or ""):
                 raise ValueError("Crypto Pay payload mismatch")
+            if order.recipient_username and invoice.get("currency_type", "fiat") != "fiat":
+                raise ValueError("Expected fiat invoice for activation")
             if str(invoice.get("currency_type") or "fiat") == "fiat":
                 if str(invoice.get("fiat") or "").upper() != settings.currency.upper():
                     raise ValueError("Crypto Pay currency mismatch")
@@ -417,10 +425,10 @@ async def process_cryptobot_invoice(invoice: dict, bot) -> str:
                 payment.status = "CONFIRMED"
                 payment.confirmed_at = utcnow()
                 newly_confirmed = True
-                if order.status == OrderStatus.PENDING.value:
+                if order.status in {OrderStatus.PENDING.value, OrderStatus.CANCELLED.value}:
                     order.status = OrderStatus.PAID.value
                 user = await session.get(User, payment.user_id)
-                telegram_id = user.telegram_id if user else None
+                telegram_id = user.telegram_id if user and not order.recipient_username else None
             await session.commit()
         elif status == "expired":
             if payment.status == "PENDING":
@@ -531,6 +539,7 @@ async def payment_poller(bot):
     try:
         await load_pending_into_watch()
         await recover_stuck_paid_orders(bot)
+        await resume_pending_notices(bot)
     except asyncio.CancelledError:
         raise
     except Exception:

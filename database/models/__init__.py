@@ -10,3 +10,5 @@ from database.models.supplier import Supplier
 from database.models.digital_key import DigitalKey
 
 from database.models.shop_setting import ShopSetting
+
+from database.models.purchase_notice import PurchaseNotice

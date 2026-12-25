@@ -3,6 +3,7 @@ from html import escape
 
 from aiogram import Router, F
 from aiogram.types import CallbackQuery
+from aiogram.fsm.context import FSMContext
 from sqlalchemy import select, func
 
 from bot.keyboards.products import buy_keyboard, unavailable_keyboard
@@ -95,7 +96,7 @@ def _split_description(value: str | None, product_name: str, price: float, stock
 
 
 @router.callback_query(F.data.startswith("product:"))
-async def product_details(callback: CallbackQuery, session):
+async def product_details(callback: CallbackQuery, session, state: FSMContext):
     try:
         product_id = int(callback.data.split(":")[1])
     except (ValueError, IndexError):
@@ -106,6 +107,10 @@ async def product_details(callback: CallbackQuery, session):
     if not product or not product.is_active or product.price <= 0:
         await callback.answer("Товар недоступен", show_alert=True)
         return
+
+    if product.activation_prompt:
+        from bot.handlers.activation import begin
+        return await begin(callback, session, state, product)
 
     local_stock = await session.scalar(
         select(func.count(DigitalKey.id)).where(

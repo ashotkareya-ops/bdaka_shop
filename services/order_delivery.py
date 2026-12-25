@@ -64,6 +64,12 @@ async def send_order_delivery(bot, order_id: int):
         if not result:
             return False
         order, product, user = result
+        if order.recipient_username:
+            if order.status != "COMPLETED":
+                return False
+            from services.activations import completed_receipt
+            await session.commit()
+            return await completed_receipt(bot, order, user.telegram_id)
         keys = (await session.scalars(
             select(DigitalKey).where(DigitalKey.order_id == order.id).order_by(DigitalKey.id)
         )).all()

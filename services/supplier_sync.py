@@ -158,14 +158,16 @@ async def sync_sandromania_catalog(session: AsyncSession) -> dict:
             skipped += 1
             continue
 
-        category = categories.get(item["category_name"])
-        if category is None:
-            category = Category(name=item["category_name"], is_active=True)
-            session.add(category)
-            await session.flush()
-            categories[category.name] = category
-
         product = existing.get(str(item["supplier_product_id"]))
+        category = None
+        if product is None or not product.category_locked:
+            category = categories.get(item["category_name"])
+            if category is None:
+                category = Category(name=item["category_name"], is_active=True)
+                session.add(category)
+                await session.flush()
+                categories[category.name] = category
+
         if product is None:
             # Publication policy only applies to new products. Subsequent syncs
             # preserve the administrator's visibility and manual price choices.
@@ -192,7 +194,9 @@ async def sync_sandromania_catalog(session: AsyncSession) -> dict:
             existing[str(item["supplier_product_id"])] = product
             created += 1
         else:
-            product.category_id = category.id
+            if category is not None and product.category_id != category.id:
+                product.catalog_position = None
+                product.category_id = category.id
             product.name = item["name"]
             # Keep the description once populated: admins can customize it and
             # routine supplier sync must not overwrite their shop copy.

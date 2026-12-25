@@ -193,6 +193,7 @@ async def _get_detailed_orders(session, page: int = 1, page_size: int = 5):
                     "cryptobot": "Crypto Pay (USD)",
                     "telegram_stars": "Telegram Stars",
                     "manual": "Ручная оплата",
+                    "balance": "Баланс магазина",
                 }
                 method = provider_names.get(
                     str(payment.provider).lower(),
@@ -225,6 +226,8 @@ async def _get_detailed_orders(session, page: int = 1, page_size: int = 5):
                 f"📊 Сделка: {_order_status_label(order.status)}\n"
                 f"🕒 Дата: {created}"
             )
+            if order.recipient_username and order.status in {"PROCESSING", "COMPLETED"} and payment and payment.status == "CONFIRMED":
+                block += f"\n🎁 Получатель: <code>@{escape(order.recipient_username)}</code>"
             if order.supplier_order_id:
                 block += f"\n🔗 Заказ поставщика: <code>{escape(str(order.supplier_order_id))}</code>"
             blocks.append(block)
@@ -238,6 +241,7 @@ async def _get_detailed_orders(session, page: int = 1, page_size: int = 5):
     kb.adjust(2)
     kb.button(text=f"📄 Страница {page}/{total_pages}", callback_data="admin:orders:current")
     kb.button(text="🔄 Обновить", callback_data=f"admin:orders:page:{page}")
+    kb.button(text="⭐ Оплаченные активации", callback_data="activate:list:0")
     kb.adjust(2, 1)
     return text, kb.as_markup()
 
@@ -290,6 +294,9 @@ async def _show_categories(target, session, edit=False):
 def _category_actions_keyboard(category, product_count):
     from aiogram.utils.keyboard import InlineKeyboardBuilder
     kb = InlineKeyboardBuilder()
+    if product_count:
+        kb.button(text="↕️ Порядок товаров", callback_data=f"rank:list:{category.id}:0")
+    kb.button(text="➕ Создать товар здесь", callback_data=f"edititem:new:{category.id}")
     kb.button(text="✏️ Переименовать", callback_data=f"admin:category:rename:{category.id}")
     if category.is_active:
         kb.button(text="⏸ Отключить", callback_data=f"admin:category:toggle:{category.id}")
@@ -583,7 +590,9 @@ async def admin_category_move_apply(callback: CallbackQuery, session):
     )).all()
     moved = len(products)
     for product in products:
+        product.catalog_position = None
         product.category_id = target_id
+        product.category_locked = True
     await session.commit()
     await callback.message.edit_text(
         f"✅ Перенесено товаров: <b>{moved}</b>\n"
@@ -650,6 +659,8 @@ def _admin_commands_text():
     return (
         "🛠 <b>Команды администратора</b>\n\n"
         "/admin — открыть панель администратора\n"
+        "В «Управлении товарами» можно выбрать категорию и настроить выдачу по @username. "
+        "После оплаты заявка появится в «Оплаченных активациях».\n\n"
         "/adminhelp — список команд администратора\n"
         "/categories — управление категориями\n"
         "/addcategory НАЗВАНИЕ — создать категорию\n"
@@ -691,6 +702,8 @@ async def admin_help_command(message: Message):
 
 @router.message(Command("admin"))
 async def admin_help(message: Message):
+    if message.chat.type != "private":
+        return
     if not is_admin(message):
         return
     await message.answer(
@@ -869,7 +882,10 @@ async def add_key(message: Message, session):
         return
 
     # Use an explicit SELECT rather than relying only on the identity-map get().
-    product = await session.scalar(select(Product).where(Product.id == product_id))
+    product = await session.scalar(select(Product).where(Product.id == product_id).with_for_update())
+    if product and product.activation_prompt:
+        await message.answer("Товар выдаётся по @username. Сначала отключи ручную выдачу.")
+        return
     if product is None:
         database_name = await session.scalar(select(text("current_database()")))
         log.warning(
@@ -922,6 +938,8 @@ async def credit_user(message: Message, session):
 
 @router.message(Command("orders"))
 async def orders(message: Message, session):
+    if message.chat.type != "private":
+        return
     if not is_admin(message):
         return
     text, keyboard = await _get_detailed_orders(session, page=1, page_size=5)
@@ -940,9 +958,12 @@ async def link_supplier(message: Message, session):
     except ValueError:
         await message.answer("ID должны быть числами.")
         return
-    product = await session.get(Product, local_id)
+    product = await session.get(Product, local_id, with_for_update=True)
     if not product:
         await message.answer("Локальный товар не найден.")
+        return
+    if product.activation_prompt:
+        await message.answer("Сначала отключи ручную выдачу по @username.")
         return
     product.supplier_name = "sandromania"
     product.supplier_product_id = supplier_id
@@ -974,7 +995,7 @@ async def set_retail_price(message: Message, session):
     try:
         product_id = int(parts[1])
         price = float(parts[2].replace(",", "."))
-        if product_id <= 0 or price <= 0:
+        if product_id <= 0 or not 0.01 <= price <= 100000000:
             raise ValueError
     except ValueError:
         await message.answer("Укажи корректный ID и цену больше нуля.")
@@ -983,8 +1004,8 @@ async def set_retail_price(message: Message, session):
     if not product:
         await message.answer("Товар не найден. Используй /products.")
         return
-    product.price = price
-    product.manual_price = price
+    product.price = round(price, 2)
+    product.manual_price = product.price
     note = "\nЦена закреплена вручную и не будет изменяться при синхронизации поставщика."
     if product.supplier_cost is not None and price < float(product.supplier_cost):
         note += "\n⚠️ Цена ниже закупочной — вы продаёте в убыток."
@@ -1207,15 +1228,20 @@ async def admin_description_edit(callback: CallbackQuery, state: FSMContext, ses
 
 # ---------- Управление товарами: включение, отключение и полное удаление ----------
 
-def _product_management_keyboard(products):
+def _product_management_keyboard(products, page=0, more=False):
     from aiogram.utils.keyboard import InlineKeyboardBuilder
     kb = InlineKeyboardBuilder()
+    kb.button(text="➕ Создать товар", callback_data="edititem:cats:0:0")
     for product in products:
         state = "🟢" if product.is_active else "⚫"
         kb.button(
             text=f"{state} {product.name[:38]} · #{product.id}",
             callback_data=f"admin:product:manage:{product.id}",
         )
+    if page:
+        kb.button(text="⬅️ Предыдущие", callback_data=f"admin:products:page:{page - 1}")
+    if more:
+        kb.button(text="Следующие ➡️", callback_data=f"admin:products:page:{page + 1}")
     kb.button(text="⬅️ В меню", callback_data="admin:home")
     kb.adjust(1)
     return kb.as_markup()
@@ -1224,6 +1250,10 @@ def _product_management_keyboard(products):
 def _product_actions_keyboard(product):
     from aiogram.utils.keyboard import InlineKeyboardBuilder
     kb = InlineKeyboardBuilder()
+    kb.button(text="↕️ Позиция в категории", callback_data=f"rank:pick:{product.category_id}:{product.id}")
+    kb.button(text="📁 Сменить категорию", callback_data=f"edititem:cats:{product.id}:0")
+    if not product.supplier_name:
+        kb.button(text="✍️ Выдача и текст для покупателя", callback_data=f"edititem:mode:{product.id}")
     kb.button(text="💰 Изменить цену", callback_data=f"admin:product:price:{product.id}")
     if (product.manual_price is not None and product.supplier_name == "sandromania"
             and product.supplier_cost is not None):
@@ -1239,20 +1269,20 @@ def _product_actions_keyboard(product):
 
 
 @router.callback_query(F.data == "admin:products")
+@router.callback_query(F.data.regexp(r"^admin:products:page:[0-9]{1,6}$"))
 async def admin_products_list(callback: CallbackQuery, session):
     if not _is_admin_callback(callback):
-        await callback.answer("Нет доступа", show_alert=True)
-        return
-    products = (await session.scalars(select(Product).order_by(Product.name).limit(100))).all()
-    if not products:
-        await callback.message.edit_text("В базе пока нет товаров.", reply_markup=admin_keyboard())
-    else:
-        await callback.message.edit_text(
-            "<b>📦 Управление товарами</b>\n\n"
-            "🟢 — отображается в каталоге\n"
-            "⚫ — отключён\n\nВыбери товар:",
-            reply_markup=_product_management_keyboard(products),
-        )
+        return await callback.answer("Нет доступа", show_alert=True)
+    page = int(callback.data.split(":")[-1]) if ":page:" in callback.data else 0
+    size = 10
+    products = (await session.scalars(
+        select(Product).order_by(Product.name, Product.id).offset(page * size).limit(size + 1)
+    )).all()
+    await callback.message.edit_text(
+        f"<b>📦 Управление товарами · {page + 1}</b>\n\n"
+        "🟢 Включён · ⚫ Отключён\nВыбери товар или создай новый.",
+        reply_markup=_product_management_keyboard(products[:size], page, len(products) > size),
+    )
     await callback.answer()
 
 
@@ -1276,11 +1306,24 @@ async def admin_product_manage(callback: CallbackQuery, session):
     orders_count = await session.scalar(
         select(func.count(Order.id)).where(Order.product_id == product_id)
     )
+    category = await session.get(Category, product.category_id)
+    section = escape(category.name) if category else "Не найдена"
+    if category and not category.is_active:
+        section += " (скрыта)"
+    delivery = "Поставщик / ключи" if product.supplier_name else "Ключи со склада"
+    price = f"{product.price:.2f} ₽"
+    if product.activation_prompt:
+        delivery = "Вручную по @username"
+        if product.activation_stars_only:
+            from services.activations import star_amount
+            price += f" · {star_amount(product.price)} ⭐"
     await callback.message.edit_text(
         f"<b>📦 {escape(product.name)}</b>\n"
         f"ID: <code>{product.id}</code>\n"
-        f"Цена: {product.price:.2f} ₽\n"
-        f"Тип цены: {'✏️ Установлена вручную' if product.manual_price is not None else '🔄 Автоматическая'}\n"
+        f"Категория: <b>{section}</b>\n"
+        f"Выдача: {delivery}\n"
+        f"Цена: {price}\n"
+        f"Тип цены: {'Вручную' if product.manual_price is not None or not product.supplier_name else 'Автоматически'}\n"
         f"Наценка: {float(product.markup_percent or 0):g}%\n"
         f"Статус: {'🟢 Активен' if product.is_active else '⚫ Отключён'}\n"
         f"CDK-записей: {local_keys}\n"
@@ -1370,7 +1413,7 @@ async def admin_product_price_save(message: Message, state: FSMContext, session)
         return
     try:
         price = float((message.text or "").strip().replace(",", "."))
-        if price <= 0:
+        if not 0.01 <= price <= 100000000:
             raise ValueError
     except ValueError:
         await message.answer("Введи корректную цену больше нуля, например 199.90.")
@@ -1472,7 +1515,7 @@ async def admin_product_delete_do(callback: CallbackQuery, session):
     except ValueError:
         await callback.answer("Некорректный ID", show_alert=True)
         return
-    product = await session.get(Product, product_id)
+    product = await session.get(Product, product_id, with_for_update=True)
     if not product:
         await callback.answer("Товар уже удалён", show_alert=True)
         return
@@ -1490,6 +1533,10 @@ async def admin_product_delete_do(callback: CallbackQuery, session):
             show_alert=True,
         )
         return
+
+    if await session.scalar(select(Order.id).where(
+            Order.product_id == product_id, Order.recipient_username.is_not(None))):
+        return await callback.answer("У товара есть история активаций. Отключи его в каталоге.", show_alert=True)
 
     # Remove dependent rows in FK-safe order. Keep generic user ledger transactions.
     order_ids = select(Order.id).where(Order.product_id == product_id)
@@ -1509,7 +1556,8 @@ async def admin_product_delete_do(callback: CallbackQuery, session):
     await callback.answer("Товар удалён")
 
 def _is_admin_callback(callback: CallbackQuery) -> bool:
-    return bool(callback.from_user and callback.from_user.id in settings.admins)
+    return bool(callback.from_user and callback.from_user.id in settings.admins and callback.message
+                and callback.message.chat.id == callback.from_user.id)
 
 
 async def _current_markup(session) -> float:

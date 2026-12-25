@@ -1,5 +1,4 @@
 import logging
-import math
 import secrets
 from html import escape
 
@@ -22,22 +21,18 @@ from database.models.transaction import Transaction
 from database.models.user import User
 from payments.providers.platega import PlategaClient
 from services import payment_watch
+from services.activations import available, snapshot, star_amount as _stars_for_rubles, username
 from utils.timeutil import utcnow
 
 router = Router()
 log = logging.getLogger(__name__)
 
-RUB_PER_STAR = 0.95
 MAX_QTY = 100
 STARS_ORDER_PREFIX = "stars-order-"
 
 
 class QuantityStates(StatesGroup):
     waiting_for_quantity = State()
-
-
-def _stars_for_rubles(amount_rub: float) -> int:
-    return math.ceil(float(amount_rub) / RUB_PER_STAR)
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +61,8 @@ async def _local_stock(session, product_id: int) -> int:
 
 async def _max_quantity(session, product: Product) -> int:
     """How many pieces can be ordered right now (own stock first, supplier stock otherwise)."""
+    if product.activation_prompt:
+        return 0
     stock = await _local_stock(session, product.id)
     if stock <= 0 and product.supplier_name == "sandromania" and product.supplier_available:
         stock = int(product.supplier_stock or 0)
@@ -124,7 +121,7 @@ async def buy_product(callback: CallbackQuery, session, state: FSMContext):
             await callback.answer("Некорректный товар", show_alert=True)
             return
         product = await session.get(Product, product_id)
-        if not product or not product.is_active:
+        if not product or not product.is_active or product.activation_prompt:
             await callback.answer("Товар недоступен", show_alert=True)
             return
         await _refresh_display(session, product)
@@ -197,7 +194,7 @@ async def request_custom_quantity(callback: CallbackQuery, state: FSMContext):
     await callback.answer()
 
 
-@router.message(QuantityStates.waiting_for_quantity)
+@router.message(QuantityStates.waiting_for_quantity, F.text, ~F.text.startswith("/"))
 async def save_custom_quantity(message: Message, state: FSMContext, session):
     try:
         quantity = int((message.text or "").strip())
@@ -233,7 +230,7 @@ async def confirm_quantity(callback: CallbackQuery, session):
         await callback.answer("Некорректный запрос", show_alert=True)
         return
     product = await session.get(Product, product_id)
-    if not product or not product.is_active:
+    if not product or not product.is_active or product.activation_prompt:
         await callback.answer("Товар недоступен", show_alert=True)
         return
     await _show_payment_methods(callback, session, product, quantity)
@@ -244,7 +241,8 @@ async def confirm_quantity(callback: CallbackQuery, session):
 # Checkout: one shared validation for every payment method
 # ---------------------------------------------------------------------------
 
-async def _prepare_checkout(callback: CallbackQuery, session, product_id: int, quantity: int):
+async def _prepare_checkout(callback: CallbackQuery, session, product_id: int, quantity: int,
+                            *, activation=None, method=None):
     """Validate product, stock and buyer. Returns (user, product, use_supplier) or None (alert shown)."""
     tg = callback.from_user.id
     user = await session.scalar(select(User).where(User.telegram_id == tg))
@@ -252,7 +250,8 @@ async def _prepare_checkout(callback: CallbackQuery, session, product_id: int, q
         log.warning("Checkout rejected: user_not_found telegram_id=%s", tg)
         await callback.answer("Профиль покупателя не найден. Отправьте /start и повторите попытку.", show_alert=True)
         return None
-    product = await session.get(Product, product_id)
+    product = await session.get(Product, product_id, with_for_update=bool(activation),
+                                populate_existing=bool(activation))
     if not product:
         await callback.answer("Товар не найден. Обновите каталог.", show_alert=True)
         return None
@@ -263,6 +262,22 @@ async def _prepare_checkout(callback: CallbackQuery, session, product_id: int, q
         log.warning("Checkout rejected: invalid_price product_id=%s price=%s", product_id, product.price)
         await callback.answer("У товара некорректная цена. Обратитесь в поддержку.", show_alert=True)
         return None
+
+    if activation or product.activation_prompt:
+        # The token comes from the user's current FSM. Never accept a name from callback_data.
+        if (not activation or quantity != 1 or activation.get("owner") != tg
+                or activation.get("offer") != snapshot(product) or not activation.get("token")
+                or not username(activation.get("recipient", ""))
+                or not await available(session, product)
+                or (product.activation_stars_only and method != "stars")):
+            await callback.answer("Данные изменились. Снова откройте товар и укажите получателя.", show_alert=True)
+            return None
+        # The product lock serializes two method buttons for the same checkout in Postgres.
+        key = "activation:" + activation["token"]
+        if await session.scalar(select(Order.id).where(Order.idempotency_key == key)):
+            await callback.answer("Заказ уже создан. Проверьте счёт или «Мои покупки».", show_alert=True)
+            return None
+        return user, product, False
 
     local_count = await _local_stock(session, product.id)
     if 0 < local_count < quantity:
@@ -300,11 +315,14 @@ async def _prepare_checkout(callback: CallbackQuery, session, product_id: int, q
     return user, product, use_supplier
 
 
-def _new_order(user: User, product: Product, quantity: int, use_supplier: bool, status: str) -> Order:
+def _new_order(user: User, product: Product, quantity: int, use_supplier: bool, status: str, activation=None) -> Order:
     return Order(
         user_id=user.id, product_id=product.id,
         price=float(product.price) * quantity, quantity=quantity, status=status,
-        idempotency_key=secrets.token_urlsafe(24) if use_supplier else None,
+        idempotency_key=("activation:" + activation["token"] if activation else
+                         secrets.token_urlsafe(24) if use_supplier else None),
+        recipient_username=activation["recipient"] if activation else None,
+        activation_title=product.name if activation else None,
     )
 
 
@@ -312,12 +330,12 @@ def _new_order(user: User, product: Product, quantity: int, use_supplier: bool, 
 # Telegram Stars
 # ---------------------------------------------------------------------------
 
-async def create_stars_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1):
-    prepared = await _prepare_checkout(callback, session, product_id, quantity)
+async def create_stars_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1, *, activation=None):
+    prepared = await _prepare_checkout(callback, session, product_id, quantity, activation=activation, method="stars")
     if not prepared:
         return
     user, product, use_supplier = prepared
-    order = _new_order(user, product, quantity, use_supplier, OrderStatus.PENDING.value)
+    order = _new_order(user, product, quantity, use_supplier, OrderStatus.PENDING.value, activation)
     session.add(order)
     await session.flush()
     payment = Payment(
@@ -330,7 +348,8 @@ async def create_stars_order(callback: CallbackQuery, session, product_id: int, 
     try:
         await callback.message.answer_invoice(
             title=product.name[:32],
-            description=f"BDAKA SHOP — заказ #{order.id}",
+            description=(f"Заказ #{order.id} · для @{order.recipient_username} · ручная активация"
+                         if activation else f"BDAKA SHOP — заказ #{order.id}"),
             payload=payment.payload,
             currency="XTR",
             prices=[LabeledPrice(label=f"{product.name[:22]} x{quantity}"[:32], amount=_stars_for_rubles(order.price))],
@@ -361,9 +380,15 @@ async def validate_stars_order(query: PreCheckoutQuery, session):
     order = await session.get(Order, payment.order_id)
     user = await session.get(User, payment.user_id)
     if (not order or order.status != OrderStatus.PENDING.value
-            or not user or user.telegram_id != query.from_user.id):
+            or not user or user.telegram_id != query.from_user.id
+            or order.user_id != payment.user_id or order.price != payment.amount):
         await query.answer(ok=False, error_message="Заказ недействителен или принадлежит другому пользователю.")
         return
+    if order.recipient_username:
+        item = await session.get(Product, order.product_id)
+        if (not await available(session, item) or item.price != order.price
+                or item.name != order.activation_title):
+            return await query.answer(ok=False, error_message="Товар изменился. Откройте его заново в каталоге.")
     await query.answer(ok=True)
 
 
@@ -384,7 +409,8 @@ async def confirm_stars_order(message: Message, session):
 
     order = await session.scalar(select(Order).where(Order.id == payment.order_id).with_for_update())
     user = await session.get(User, payment.user_id)
-    if not order or not user or user.telegram_id != message.from_user.id:
+    if (not order or not user or user.telegram_id != message.from_user.id
+            or order.user_id != payment.user_id or order.price != payment.amount):
         await message.answer("Не удалось подтвердить владельца заказа. Обратитесь в поддержку.")
         return
     if payment.status == "CONFIRMED":
@@ -400,7 +426,8 @@ async def confirm_stars_order(message: Message, session):
     order.status = OrderStatus.PAID.value
     await session.commit()
 
-    await message.answer(f"✅ Оплата заказа <b>#{order.id}</b> подтверждена в Telegram Stars. Готовим товар…")
+    if not order.recipient_username:
+        await message.answer(f"✅ Оплата заказа <b>#{order.id}</b> подтверждена в Telegram Stars. Готовим товар…")
     from services.payment_service import fulfill_paid_order
     await fulfill_paid_order(order.id, message.bot)
 
@@ -409,15 +436,15 @@ async def confirm_stars_order(message: Message, session):
 # Platega (card / SBP)
 # ---------------------------------------------------------------------------
 
-async def create_platega_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1):
+async def create_platega_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1, *, activation=None):
     if not settings.platega_enabled:
         await callback.answer("Оплата картой/СБП пока не настроена", show_alert=True)
         return
-    prepared = await _prepare_checkout(callback, session, product_id, quantity)
+    prepared = await _prepare_checkout(callback, session, product_id, quantity, activation=activation, method="platega")
     if not prepared:
         return
     user, product, use_supplier = prepared
-    order = _new_order(user, product, quantity, use_supplier, OrderStatus.PENDING.value)
+    order = _new_order(user, product, quantity, use_supplier, OrderStatus.PENDING.value, activation)
     session.add(order)
     await session.flush()
     payment = Payment(
@@ -447,6 +474,13 @@ async def create_platega_order(callback: CallbackQuery, session, product_id: int
         await callback.answer("Ошибка создания платежа", show_alert=True)
         return
 
+    if activation:
+        await callback.message.answer(
+            f"🧾 <b>Заказ #{order.id}</b> · {escape(product.name)}\n"
+            f"Получатель: <code>@{order.recipient_username}</code>\nК оплате: {order.price:.2f} ₽\n"
+            "После подтверждения оплаты заказ попадёт к администратору для ручной выдачи.",
+            reply_markup=invoice_keyboard(invoice["url"], order.id))
+        return await callback.answer("Счёт создан")
     await callback.message.answer(
         f"🧾 <b>Заказ #{order.id} создан</b>\n"
         f"Товар: {escape(product.name)}\n"
@@ -499,7 +533,7 @@ async def check_payment(callback: CallbackQuery, session):
             state = str(invoice.get("status") or "").lower()
             if state == "paid":
                 await process_cryptobot_invoice(invoice, callback.bot)
-                await callback.answer("Оплата подтверждена. Выдача товара запущена.", show_alert=True)
+                await callback.answer("Оплата подтверждена. Статус заказа — в «Моих покупках».", show_alert=True)
             elif state == "expired":
                 await process_cryptobot_invoice(invoice, callback.bot)
                 await callback.answer("Счёт истёк. Оформите заказ заново.", show_alert=True)
@@ -532,16 +566,16 @@ async def check_payment(callback: CallbackQuery, session):
         await notify_admins(callback.bot, f"⚠️ Проверка оплаты заказа #{order_id} не удалась:\n"
                                           f"{type(exc).__name__}: {escape(str(exc)[:500])}")
         await callback.answer("Не удалось проверить статус. Попробуйте через минуту. "
-                              "Если вы уже оплатили — товар придёт автоматически, администратор уведомлён.",
+                              "Если вы уже оплатили, не платите повторно. Администратор уведомлён.",
                               show_alert=True)
         return
     if status == "CONFIRMED":
-        await callback.answer("✅ Оплата подтверждена! Товар отправляется.", show_alert=True)
+        await callback.answer("✅ Оплата подтверждена. Статус заказа — в «Моих покупках».", show_alert=True)
     elif status in PLATEGA_FINAL_FAIL:
         await callback.answer("Платёж отменён. Оформите заказ заново.", show_alert=True)
     else:
         await callback.answer(
-            "⏳ Платёж пока не поступил. Если вы уже оплатили — подождите минуту: товар придёт автоматически.",
+            "⏳ Платёж пока не поступил. Если вы уже оплатили — дождитесь подтверждения.",
             show_alert=True,
         )
 
@@ -550,17 +584,17 @@ async def check_payment(callback: CallbackQuery, session):
 # Crypto Pay
 # ---------------------------------------------------------------------------
 
-async def create_crypto_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1):
+async def create_crypto_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1, *, activation=None):
     from payments.providers.cryptobot import CryptoBotClient, CryptoBotError
 
     if not settings.crypto_pay_enabled:
         await callback.answer("Оплата криптовалютой пока не настроена", show_alert=True)
         return
-    prepared = await _prepare_checkout(callback, session, product_id, quantity)
+    prepared = await _prepare_checkout(callback, session, product_id, quantity, activation=activation, method="crypto")
     if not prepared:
         return
     user, product, use_supplier = prepared
-    order = _new_order(user, product, quantity, use_supplier, OrderStatus.PENDING.value)
+    order = _new_order(user, product, quantity, use_supplier, OrderStatus.PENDING.value, activation)
     session.add(order)
     await session.flush()
     payment = Payment(
@@ -594,6 +628,14 @@ async def create_crypto_order(callback: CallbackQuery, session, product_id: int,
         return
 
     minutes = max(1, settings.crypto_pay_expires_in // 60)
+    if activation:
+        await callback.message.answer(
+            f"🧾 <b>Заказ #{order.id}</b> · {escape(product.name)}\n"
+            f"Получатель: <code>@{order.recipient_username}</code>\n"
+            f"К оплате: {order.price:.2f} ₽ по курсу Crypto Bot. Счёт действует {minutes} мин.\n"
+            "После подтверждения оплаты заказ попадёт к администратору для ручной выдачи.",
+            reply_markup=invoice_keyboard(str(pay_url), order.id))
+        return await callback.answer("Счёт создан")
     await callback.message.answer(
         f"🧾 <b>Заказ #{order.id} создан</b>\n"
         f"Товар: {escape(product.name)}\n"
@@ -608,8 +650,8 @@ async def create_crypto_order(callback: CallbackQuery, session, product_id: int,
 # Internal balance
 # ---------------------------------------------------------------------------
 
-async def create_balance_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1):
-    prepared = await _prepare_checkout(callback, session, product_id, quantity)
+async def create_balance_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1, *, activation=None):
+    prepared = await _prepare_checkout(callback, session, product_id, quantity, activation=activation, method="balance")
     if not prepared:
         return
     user, product, use_supplier = prepared
@@ -626,15 +668,18 @@ async def create_balance_order(callback: CallbackQuery, session, product_id: int
         await callback.answer("Недостаточно средств на балансе. Пополните баланс в профиле.", show_alert=True)
         return
 
-    order = _new_order(user, product, quantity, use_supplier, OrderStatus.PAID.value)
+    order = _new_order(user, product, quantity, use_supplier, OrderStatus.PAID.value, activation)
     user.balance = round(float(user.balance) - total_price, 2)
     session.add(order)
     await session.flush()
+    if activation:
+        session.add(Payment(user_id=user.id, order_id=order.id, amount=total_price, provider="balance",
+                            status="CONFIRMED", confirmed_at=utcnow(), payload=f"balance-order-{order.id}"))
     session.add(Transaction(
         user_id=user.id, amount=-total_price, type="PURCHASE",
         description=f"Покупка #{order.id}: {product.name}",
     ))
     await session.commit()
-    await callback.answer("Оплачено с баланса")
     from services.payment_service import fulfill_paid_order
     await fulfill_paid_order(order.id, callback.bot)
+    await callback.answer("Оплачено с баланса")

@@ -1,5 +1,5 @@
 from datetime import datetime
-from sqlalchemy import String, Float, Boolean, ForeignKey, Text, Integer, DateTime
+from sqlalchemy import false, true, String, Float, Boolean, ForeignKey, Text, Integer, DateTime
 from sqlalchemy.orm import Mapped, mapped_column, relationship
 from database.base import Base
 
@@ -9,10 +9,17 @@ class Product(Base):
 
     id: Mapped[int] = mapped_column(primary_key=True)
     category_id: Mapped[int] = mapped_column(ForeignKey("categories.id"))
+    # Unranked rows follow the manually ordered items, sorted by their original names.
+    catalog_position: Mapped[int | None] = mapped_column(Integer, nullable=True)
     name: Mapped[str] = mapped_column(String(180))
     price: Mapped[float] = mapped_column(Float, default=0.0)  # retail price
     description: Mapped[str] = mapped_column(Text, default="")
     is_active: Mapped[bool] = mapped_column(Boolean, default=True)
+
+    # A nonempty prompt enables manual fulfilment (one Telegram recipient per order).
+    category_locked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
+    activation_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    activation_stars_only: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
 
     supplier_name: Mapped[str | None] = mapped_column(String(80), nullable=True)
     supplier_product_id: Mapped[int | None] = mapped_column(nullable=True)

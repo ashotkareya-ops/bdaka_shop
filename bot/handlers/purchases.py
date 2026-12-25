@@ -45,7 +45,7 @@ async def purchases(callback: CallbackQuery, session):
             "CANCELLED": "🚫",
         }.get(order.status, "📦")
         kb.button(
-            text=f"{status} {product.name[:32]} · #{order.id}",
+            text=f"{status} {(order.activation_title or product.name)[:32]} · #{order.id}",
             callback_data=f"order:open:{order.id}",
         )
     kb.button(text="👤 В профиль", callback_data="balance:profile")
@@ -84,7 +84,7 @@ async def purchases_command(message: Message, session):
             "CANCELLED": "🚫",
         }.get(order.status, "📦")
         kb.button(
-            text=f"{status} {product.name[:32]} · #{order.id}",
+            text=f"{status} {(order.activation_title or product.name)[:32]} · #{order.id}",
             callback_data=f"order:open:{order.id}",
         )
     kb.button(text="👤 В профиль", callback_data="balance:profile")
@@ -107,6 +107,17 @@ async def open_order_delivery(callback: CallbackQuery, session):
     order = await _get_owned_order(session, callback.from_user.id, order_id)
     if not order:
         await callback.answer("Заказ не найден", show_alert=True)
+        return
+    if order.recipient_username and order.status != "COMPLETED":
+        status = {
+            "PENDING": "Ожидает оплаты. Проверьте счёт в чате.",
+            "CANCELLED": "Счёт отменён или истёк.",
+            "FAILED": "Не удалось выставить счёт.",
+            "PAID": "Оплачено. Передаём заказ администратору.",
+            "PROCESSING": "Оплачено. Ждём ручной активации." if not order.activation_by
+                          else "Оплачено. Администратор взял заказ в работу.",
+        }.get(order.status, "Проверяем заказ.")
+        await callback.answer(f"Заказ #{order.id} для @{order.recipient_username}\n{status}", show_alert=True)
         return
     if order.status != "COMPLETED":
         hints = {

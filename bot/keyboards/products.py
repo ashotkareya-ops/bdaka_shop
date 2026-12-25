@@ -2,6 +2,8 @@ from aiogram.utils.keyboard import InlineKeyboardBuilder
 
 
 def _stock_label(product):
+    if product.activation_prompt:
+        return "✍️ По @username"
     if not product.supplier_name:
         return "📦"
     if not product.supplier_available or product.supplier_stock == 0:
@@ -15,8 +17,12 @@ def products_keyboard(products):
     kb = InlineKeyboardBuilder()
     for product in products:
         stock = _stock_label(product)
+        price = f"{product.price:.2f}".rstrip("0").rstrip(".") + " ₽"
+        if product.activation_prompt and product.activation_stars_only:
+            from services.activations import star_amount
+            price = f"{star_amount(product.price)} ⭐"
         kb.button(
-            text=f"{product.name} · {product.price:.0f} ₽ · {stock}",
+            text=f"{product.name} · {price} · {stock}",
             callback_data=f"product:{product.id}",
         )
     kb.button(text="⬅️ К разделам", callback_data="back:catalog")

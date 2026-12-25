@@ -32,16 +32,17 @@ async def stuck_orders(message: Message, session):
     rows = (await session.execute(
         select(Order.id, Order.status, Order.created_at, Product.name, User.telegram_id)
         .join(Product, Product.id == Order.product_id).join(User, User.id == Order.user_id)
-        .where(Order.status.in_([OrderStatus.PAID.value, OrderStatus.PROCESSING.value]))
+        .where(Order.status.in_([OrderStatus.PAID.value, OrderStatus.PROCESSING.value]),
+               (Order.recipient_username.is_(None)) | (Order.status == OrderStatus.PAID.value))
         .order_by(Order.id.desc()).limit(30)
     )).all()
     if not rows:
-        await message.answer("✅ Зависших оплаченных заказов нет.")
+        await message.answer("✅ Зависших оплаченных заказов нет. Ручная выдача — в /admin → Оплаченные активации.")
         return
     lines = [f"#{oid} · {status} · {escape(name[:30])} · tg {tg} · {created:%d.%m %H:%M}"
              for oid, status, created, name, tg in rows]
     await message.answer("<b>Оплачены, но не выданы:</b>\n" + "\n".join(lines)
-                         + "\n\nPAID выдаются автоматически (проверка раз в ~20 сек).\n"
+                         + "\n\nPAID ожидают автоматической обработки.\n"
                            "PROCESSING требует ручной проверки (поставщик/склад).")
 
 

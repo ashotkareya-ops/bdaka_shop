@@ -4,6 +4,7 @@ from aiogram.filters import Command
 from sqlalchemy import select
 from database.models.category import Category
 from database.models.product import Product
+from services.catalog import get_products
 from bot.keyboards.catalog import categories_keyboard
 from bot.keyboards.products import products_keyboard
 from bot.utils.section_media import send_section, product_banner
@@ -62,17 +63,11 @@ async def category_products(callback: CallbackQuery, session):
     if not category or not category.is_active:
         await callback.answer("Раздел недоступен", show_alert=True)
         return
-    products = (await session.scalars(
-        select(Product).where(
-            Product.category_id == category_id,
-            Product.is_active.is_(True),
-            Product.price > 0,
-        ).order_by(Product.name)
-    )).all()
+    products = await get_products(session, category_id)
     if not products:
         await callback.answer("В этом разделе пока нет товаров", show_alert=True)
         return
-    text = "Выберите товар. Остаток указан по последним данным поставщика."
+    text = "Выберите товар, чтобы узнать подробности и перейти к оформлению."
     await send_section(callback.message, product_banner(products[0]), text,
                        reply_markup=products_keyboard(products))
     await callback.answer()

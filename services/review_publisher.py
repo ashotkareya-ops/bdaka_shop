@@ -1,116 +1,144 @@
-import hashlib
-import logging
-from datetime import datetime
+"""Publish real completed purchases only. No recurring scans and no historical backfill."""
+from datetime import timedelta, timezone
 from html import escape
-from urllib.parse import urlparse
-from zoneinfo import ZoneInfo
+import logging
+import re
 
-from sqlalchemy import select
+from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound,
+                                TelegramRetryAfter)
+from sqlalchemy import and_, or_, select, update
 
 from config.settings import settings
 from database.engine import SessionLocal
+from database.models.category import Category
 from database.models.order import Order
 from database.models.product import Product
+from database.models.purchase_notice import PurchaseNotice
+from utils.timeutil import utcnow
 
 log = logging.getLogger(__name__)
+# This is the explicitly designated sales channel. Changing a profile link must not redirect posts.
+CHANNEL = "@bdaka_reviews"
+MSK = timezone(timedelta(hours=3), "MSK")
+STALE_AFTER = timedelta(minutes=5)
+_DURATION = re.compile(r"^[^\w]*\d+\s*(?:мес(?:яц(?:а|ев)?)?|дн(?:я|ей)?|год[а]?|лет|mo(?:nths?)?|days?|years?)\.?\s*$", re.I)
 
 
-def _reviews_chat_id() -> str:
-    """
-    Resolve the reviews destination from config/settings.py.
-    Supports @username, https://t.me/username and numeric channel IDs.
-    """
-    value = (settings.shop_reviews_url or "").strip()
-    if not value:
-        raise ValueError("SHOP_REVIEWS_URL / shop_reviews_url is empty")
+async def queue_notice(session, order, product=None):
+    """Call once in the same transaction that changes a locked order to COMPLETED."""
+    if order.status != "COMPLETED":
+        raise ValueError("Cannot queue an unfulfilled order")
+    title = order.activation_title or (product.name if product else "")
+    if not title or _DURATION.fullmatch(title.strip()):
+        row = (await session.execute(
+            select(Product.name, Category.name).join(Category, Product.category_id == Category.id)
+            .where(Product.id == order.product_id)
+        )).first()
+        if row:
+            title = title or row[0]
+            if _DURATION.fullmatch(title.strip()):
+                title = f"{row[1]} · {title}"
+    session.add(PurchaseNotice(order_id=order.id, title=(title or "Товар")[:320],
+                               quantity=order.quantity or 1, completed_at=utcnow()))
 
-    if value.startswith("-100") or value.lstrip("-").isdigit():
-        return value
 
-    if value.startswith("@"):
-        return value
+def render_notice(notice):
+    # The DB stores naive UTC values. UTC+3 also works on Windows without IANA tzdata.
+    when = notice.completed_at
+    if when.tzinfo is None:
+        when = when.replace(tzinfo=timezone.utc)
+    when = when.astimezone(MSK)
+    title = escape(" ".join(notice.title.split()))
+    return (
+        "<blockquote>📦 <b>New Purchase!</b>\n\n"
+        f"👤 ID: <code>{escape(notice.public_id)}</code>\n"
+        f"🛍 Product: <b>{title}</b>\n"
+        f"🟢 Quantity: <b>{notice.quantity}</b>\n"
+        f"⏳ Time: <b>{when:%d-%m-%Y %H:%M} MSK</b></blockquote>"
+    )
 
-    parsed = urlparse(value if "://" in value else f"https://{value}")
-    path = parsed.path.strip("/")
-    if not path or path.startswith("+") or path.startswith("joinchat"):
-        raise ValueError(
-            "Reviews URL must be a public channel link such as https://t.me/bdaka_reviews"
+
+def retryable():
+    return or_(PurchaseNotice.state.in_(("PENDING", "FAILED", "UNKNOWN")),
+               and_(PurchaseNotice.state == "SENDING",
+                    PurchaseNotice.attempted_at < utcnow() - STALE_AFTER))
+
+
+async def _claim(order_id, retry_attempt):
+    """Atomic across retries and multiple bot processes. Never hold a DB lock during HTTP."""
+    condition = (PurchaseNotice.state == "PENDING" if retry_attempt is None
+                 else and_(retryable(), PurchaseNotice.attempts == retry_attempt))
+    async with SessionLocal() as db:
+        item = await db.scalar(
+            update(PurchaseNotice)
+            .where(PurchaseNotice.order_id == order_id, condition,
+                   select(Order.id).where(Order.id == order_id, Order.status == "COMPLETED").exists())
+            .values(state="SENDING", attempted_at=utcnow(), attempts=PurchaseNotice.attempts + 1)
+            .returning(PurchaseNotice)
         )
-    username = path.split("/")[0]
-    if username.startswith("@"):
-        return username
-    return f"@{username}"
+        await db.commit()
+        return item
 
 
-async def publish_purchase_notice(bot, order_id: int) -> bool:
-    """
-    Publish an automatically generated purchase log (not a customer-written review).
-    The entire notice is wrapped in Telegram blockquote formatting to match the
-    highlighted framed style shown by the user.
-    """
-    try:
-        async with SessionLocal() as session:
-            row = await session.execute(
-                select(Order, Product)
-                .join(Product, Order.product_id == Product.id)
-                .where(Order.id == order_id)
+async def _record(notice, state, message_id=None):
+    async with SessionLocal() as db:
+        await db.execute(
+            update(PurchaseNotice)
+            .where(PurchaseNotice.order_id == notice.order_id, PurchaseNotice.state == "SENDING",
+                   PurchaseNotice.attempts == notice.attempts)
+            .values(state=state, message_id=message_id)
+        )
+        await db.commit()
+
+
+async def _warn_admins(bot, order_id, problem):
+    for admin in settings.admins:
+        try:
+            await bot.send_message(
+                admin, f"⚠️ Публикация заказа #{order_id} в {CHANNEL}\n{problem}\n"
+                "Заказ уже выполнен. Открой /admin → Публикации покупок."
             )
-            result = row.first()
-            if not result:
-                log.warning("Purchase notice skipped: order %s was not found", order_id)
-                return False
+        except Exception:
+            log.warning("Could not send purchase log warning to an administrator")
 
-            order, product = result
-            if order.status != "COMPLETED":
-                log.info(
-                    "Purchase notice skipped for order %s: status=%s",
-                    order_id, order.status
-                )
-                return False
 
-            created_at = order.created_at
-            if created_at is None:
-                created_at = datetime.now(ZoneInfo("Europe/Moscow"))
-            elif created_at.tzinfo is None:
-                created_at = created_at.replace(tzinfo=ZoneInfo("UTC"))
-                created_at = created_at.astimezone(ZoneInfo("Europe/Moscow"))
-            else:
-                created_at = created_at.astimezone(ZoneInfo("Europe/Moscow"))
-
-            product_name = escape(product.name)
-            time_text = created_at.strftime("%d-%m-%Y %H:%M MSK")
-
-        purchase_id = hashlib.sha256(
-            f"BDAKA-PURCHASE-{order_id}".encode("utf-8")
-        ).hexdigest()[:10].upper()
-
-        text = (
-            "<blockquote>"
-            "📦 <b>New Purchase!</b>\n\n"
-            f"👤 ID: <code>{purchase_id}</code>\n"
-            f"🛍 Product: <b>{product_name}</b>\n"
-            "🟢 Quantity: <b>1</b>\n"
-            f"⏳ Time: <b>{time_text}</b>"
-            "</blockquote>"
-        )
-
-        chat_id = _reviews_chat_id()
-        message = await bot.send_message(
-            chat_id=chat_id,
-            text=text,
-            disable_web_page_preview=True,
-        )
-        log.info(
-            "Purchase notice published: order_id=%s chat_id=%s message_id=%s",
-            order_id, chat_id, message.message_id
-        )
+async def publish_purchase_notice(bot, order_id: int, *, retry_attempt=None) -> bool:
+    """Never re-send an uncertain Telegram request automatically or undo a completed sale."""
+    try:
+        item = await _claim(order_id, retry_attempt)
+        if item is None:
+            return False
+        try:
+            result = await bot.send_message(chat_id=CHANNEL, text=render_notice(item),
+                                            parse_mode="HTML", disable_web_page_preview=True)
+        except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter) as exc:
+            await _record(item, "FAILED")
+            log.warning("Channel rejected order %s (%s)", order_id, type(exc).__name__)
+            problem = (f"Повтори через {exc.retry_after} сек." if isinstance(exc, TelegramRetryAfter)
+                       else "Telegram отклонил публикацию. Проверь права бота в канале.")
+            await _warn_admins(bot, order_id, problem)
+            return False
+        except Exception as exc:
+            await _record(item, "UNKNOWN")
+            log.warning("Uncertain Telegram delivery for order %s (%s)", order_id, type(exc).__name__)
+            await _warn_admins(bot, order_id, f"Нет подтверждения от Telegram. Сначала проверь ID {item.public_id} в канале.")
+            return False
+        await _record(item, "SENT", getattr(result, "message_id", None))
+        log.info("Purchase notice published for order %s", order_id)
         return True
-
     except Exception:
-        # Publishing must never interrupt order fulfilment.
-        log.exception(
-            "Could not publish purchase notice for order %s. "
-            "Check bot admin rights and shop_reviews_url.",
-            order_id
-        )
+        log.exception("Could not persist publication status for order %s", order_id)
+        await _warn_admins(bot, order_id, "Не удалось проверить статус. Сверь публикацию в канале.")
         return False
+
+
+async def resume_pending_notices(bot):
+    """One startup read for crashes between commit and send. Never replay a sent or uncertain post."""
+    async with SessionLocal() as db:
+        ids = (await db.scalars(
+            select(PurchaseNotice.order_id).join(Order, Order.id == PurchaseNotice.order_id)
+            .where(PurchaseNotice.state == "PENDING", Order.status == "COMPLETED")
+            .order_by(PurchaseNotice.completed_at)
+        )).all()
+    for order_id in ids:
+        await publish_purchase_notice(bot, order_id)
