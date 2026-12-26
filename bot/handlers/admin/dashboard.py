@@ -14,6 +14,8 @@ from database.models.order import Order
 from database.models.category import Category
 from database.models.product import Product
 from database.models.digital_key import DigitalKey
+from database.models.delivery_issue import DeliveryIssue
+from services.delivery_data import valid_item
 from database.models.user import User
 from database.models.transaction import Transaction
 from database.models.payment import Payment
@@ -113,7 +115,7 @@ async def admin_profile_link_save(message: Message, state: FSMContext, session):
         return
     if raw.lower() == "/cancel":
         await state.clear()
-        await message.answer("Изменение отменено.", reply_markup=admin_keyboard())
+        await message.answer("Изменение отменено.", reply_markup=admin_keyboard(owner=message.from_user.id in settings.owner_ids))
         return
     if raw == "0":
         value = ""
@@ -161,7 +163,8 @@ async def _get_detailed_orders(session, page: int = 1, page_size: int = 5):
     offset = (page - 1) * page_size
 
     rows = (await session.execute(
-        select(Order, User, Product)
+        select(Order, User, Product, DeliveryIssue.state)
+        .outerjoin(DeliveryIssue, DeliveryIssue.order_id == Order.id)
         .join(User, Order.user_id == User.id)
         .join(Product, Order.product_id == Product.id)
         .order_by(Order.created_at.desc(), Order.id.desc())
@@ -173,7 +176,7 @@ async def _get_detailed_orders(session, page: int = 1, page_size: int = 5):
         text = "📦 <b>Заказы</b>\n\nЗаказов пока нет."
     else:
         blocks = [f"📦 <b>Заказы · страница {page}/{total_pages}</b>"]
-        for order, user, product in rows:
+        for order, user, product, issue_state in rows:
             if user.username:
                 buyer = f"@{escape(user.username)}"
             elif user.full_name:
@@ -226,6 +229,11 @@ async def _get_detailed_orders(session, page: int = 1, page_size: int = 5):
                 f"📊 Сделка: {_order_status_label(order.status)}\n"
                 f"🕒 Дата: {created}"
             )
+            if issue_state in {"REVIEW", "ARCHIVED"}:
+                block = block.replace("списание с баланса магазина", "требуется сверка")
+                block = block.replace(_order_status_label(order.status), "🔎 Сверить старую выдачу и оплату")
+            if issue_state == "OPEN":
+                block += "\n🚨 <b>Проблема с выдачей</b>"
             if order.recipient_username and order.status in {"PROCESSING", "COMPLETED"} and payment and payment.status == "CONFIRMED":
                 block += f"\n🎁 Получатель: <code>@{escape(order.recipient_username)}</code>"
             if order.supplier_order_id:
@@ -241,6 +249,7 @@ async def _get_detailed_orders(session, page: int = 1, page_size: int = 5):
     kb.adjust(2)
     kb.button(text=f"📄 Страница {page}/{total_pages}", callback_data="admin:orders:current")
     kb.button(text="🔄 Обновить", callback_data=f"admin:orders:page:{page}")
+    kb.button(text="🚨 Проблемы выдачи", callback_data="issue:list:0")
     kb.button(text="⭐ Оплаченные активации", callback_data="activate:list:0")
     kb.adjust(2, 1)
     return text, kb.as_markup()
@@ -673,7 +682,7 @@ def _admin_commands_text():
         "/resend ORDER_ID — повторно отправить покупателю данные заказа\n"
         "/setmarkup ПРОЦЕНТ — изменить наценку поставщика\n"
         "/setdescription PRODUCT_ID — изменить описание\n"
-        "/addkey PRODUCT_ID | CDK — добавить CDK\n"
+        "/addkey PRODUCT_ID | CDK — добавить ключ для локального товара\n"
         "/credit USER_ID СУММА — начислить баланс\n"
         "/orders — список заказов по страницам\n"
         "/linksupplier PRODUCT_ID SUPPLIER_ID — связать товар с поставщиком\n"
@@ -708,7 +717,7 @@ async def admin_help(message: Message):
         return
     await message.answer(
         "<b>Панель администратора</b>\nВыбери нужный раздел:",
-        reply_markup=admin_keyboard(),
+        reply_markup=admin_keyboard(owner=message.from_user.id in settings.owner_ids),
     )
 
 @router.message(Command("addcategory"))
@@ -899,6 +908,10 @@ async def add_key(message: Message, session):
         )
         return
 
+    if product.supplier_name:
+        return await message.answer("Товар связан с поставщиком. Ключи для него бот закупает через API.")
+    if not valid_item(parts[1]):
+        return await message.answer("Это шаблон или некорректные данные. Укажи действительный ключ или ссылку.")
     try:
         session.add(DigitalKey(product_id=product_id, code=parts[1], status="AVAILABLE"))
         await session.commit()
@@ -970,7 +983,7 @@ async def link_supplier(message: Message, session):
     await session.commit()
     await message.answer(
         f"Товар {escape(product.name)} связан с Sandromania product_id={supplier_id}. "
-        "При отсутствии локального CDK бот сможет запросить закупку у поставщика."
+        "После оплаты бот закупит товар у поставщика. Локальные ключи не используются."
     )
 
 @router.message(Command("supplierbalance"))
@@ -1174,7 +1187,7 @@ async def admin_descriptions(callback: CallbackQuery, session):
         return
     rows = (await session.scalars(select(Product).order_by(Product.name).limit(50))).all()
     if not rows:
-        await callback.message.edit_text("В базе пока нет товаров.", reply_markup=admin_keyboard())
+        await callback.message.edit_text("В базе пока нет товаров.", reply_markup=admin_keyboard(owner=callback.from_user.id in settings.owner_ids))
         await callback.answer()
         return
     from aiogram.utils.keyboard import InlineKeyboardBuilder
@@ -1310,7 +1323,7 @@ async def admin_product_manage(callback: CallbackQuery, session):
     section = escape(category.name) if category else "Не найдена"
     if category and not category.is_active:
         section += " (скрыта)"
-    delivery = "Поставщик / ключи" if product.supplier_name else "Ключи со склада"
+    delivery = "Закупка у поставщика" if product.supplier_name else "Ключи со склада"
     price = f"{product.price:.2f} ₽"
     if product.activation_prompt:
         delivery = "Вручную по @username"
@@ -1551,7 +1564,7 @@ async def admin_product_delete_do(callback: CallbackQuery, session):
         f"🗑 Товар <b>{product_name}</b> (ID {product_id}) полностью удалён.\n"
         "Связанные CDK, заказы и платежи удалены. "
         "Общие записи балансовых транзакций сохранены.",
-        reply_markup=admin_keyboard(),
+        reply_markup=admin_keyboard(owner=callback.from_user.id in settings.owner_ids),
     )
     await callback.answer("Товар удалён")
 
@@ -1727,7 +1740,7 @@ async def admin_markup_apply(callback: CallbackQuery, session):
         f"✅ Наценка <b>{markup:g}%</b> установлена.\n"
         f"Пересчитано товаров: <b>{changed}</b>.\n"
         f"Индивидуальные цены сохранены: <b>{len(rows) - changed}</b>.",
-        reply_markup=admin_keyboard(),
+        reply_markup=admin_keyboard(owner=callback.from_user.id in settings.owner_ids),
     )
     await callback.answer("Цены обновлены")
 
@@ -1763,7 +1776,7 @@ async def admin_home(callback: CallbackQuery):
         return
     await callback.message.edit_text(
         "<b>Панель администратора</b>\nВыбери нужный раздел:",
-        reply_markup=admin_keyboard(),
+        reply_markup=admin_keyboard(owner=callback.from_user.id in settings.owner_ids),
     )
     await callback.answer()
 

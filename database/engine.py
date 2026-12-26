@@ -88,6 +88,11 @@ async def init_db():
     async with engine.begin() as conn:
         await conn.run_sync(Base.metadata.create_all)
         await conn.run_sync(_migrate_existing_installation)
+        from database.delivery_upgrade import upgrade
+        await conn.run_sync(upgrade)
+    from services.team import reload_team
+    async with SessionLocal() as session:
+        await reload_team(session)
 
 
 async def close_db():

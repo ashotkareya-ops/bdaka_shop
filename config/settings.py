@@ -1,7 +1,7 @@
 from functools import lru_cache
 from pathlib import Path
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -74,8 +74,17 @@ class Settings(BaseSettings):
         populate_by_name=True,
     )
 
+    _shop_admins: frozenset[int] = PrivateAttr(default_factory=frozenset)
+
+    def set_shop_admins(self, ids: frozenset[int]) -> None:
+        self._shop_admins = frozenset(ids)
+
     @property
     def admins(self) -> set[int]:
+        return self.owner_ids | self._shop_admins
+
+    @property
+    def owner_ids(self) -> set[int]:
         return {
             int(x.strip())
             for x in self.admin_ids.split(",")

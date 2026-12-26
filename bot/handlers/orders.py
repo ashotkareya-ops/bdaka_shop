@@ -7,13 +7,13 @@ from aiogram.exceptions import TelegramBadRequest
 from aiogram.fsm.context import FSMContext
 from aiogram.fsm.state import State, StatesGroup
 from aiogram.types import CallbackQuery, LabeledPrice, Message, PreCheckoutQuery
-from sqlalchemy import func, select
+from sqlalchemy import select
 
 from bot.keyboards.payments import invoice_keyboard, payment_method_keyboard
 from bot.keyboards.products import quantity_keyboard
 from config.constants import OrderStatus
 from config.settings import settings
-from database.models.digital_key import DigitalKey
+from services.delivery_data import stock_count, supplier_item
 from database.models.order import Order
 from database.models.payment import Payment
 from database.models.product import Product
@@ -51,21 +51,13 @@ async def _edit(callback: CallbackQuery, text: str, markup) -> None:
             raise
 
 
-async def _local_stock(session, product_id: int) -> int:
-    return await session.scalar(
-        select(func.count(DigitalKey.id)).where(
-            DigitalKey.product_id == product_id, DigitalKey.status == "AVAILABLE"
-        )
-    ) or 0
-
-
 async def _max_quantity(session, product: Product) -> int:
-    """How many pieces can be ordered right now (own stock first, supplier stock otherwise)."""
     if product.activation_prompt:
         return 0
-    stock = await _local_stock(session, product.id)
-    if stock <= 0 and product.supplier_name == "sandromania" and product.supplier_available:
-        stock = int(product.supplier_stock or 0)
+    if supplier_item(product):
+        stock = int(product.supplier_stock or 0) if product.supplier_available else 0
+    else:
+        stock = await stock_count(session, product)
     return max(0, min(stock, MAX_QTY))
 
 
@@ -82,7 +74,7 @@ def _quantity_text(product: Product, quantity: int, max_quantity: int) -> str:
 
 async def _refresh_display(session, product: Product) -> None:
     """Show the buyer the price they will really pay (supplier products reprice from cost)."""
-    if await _local_stock(session, product.id) == 0:
+    if supplier_item(product):
         from services.supplier_sync import refresh_price_for_display
         await refresh_price_for_display(session, product)
 
@@ -102,7 +94,7 @@ async def _show_payment_methods(callback: CallbackQuery, session, product: Produ
         f"🔢 Количество: <b>{quantity}</b>\n"
         f"💰 К оплате: <b>{total:.2f} ₽</b>\n"
         f"💳 Ваш баланс: <b>{balance:.2f} ₽</b>\n\n"
-        f"Выберите способ оплаты. Товар придёт в этот чат сразу после подтверждения оплаты."
+        f"Выберите способ оплаты. После подтверждения оплаты мы начнём выдачу товара."
     )
     await _edit(callback, text, payment_method_keyboard(product.id, quantity, balance=balance, total=total))
 
@@ -138,7 +130,9 @@ async def buy_product(callback: CallbackQuery, session, state: FSMContext):
                         quantity_keyboard(product_id, 1, max_quantity))
         await callback.answer()
         return
-    if len(parts) != 4:
+    if len(parts) == 4 and parts[1] == "balance":
+        return await callback.answer("Откройте товар заново для безопасной оплаты.", show_alert=True)
+    if len(parts) != 4 and not (len(parts) == 5 and parts[1] == "balance" and len(parts[4]) == 24):
         await callback.answer("Некорректный запрос", show_alert=True)
         return
     method, raw_product_id, raw_quantity = parts[1], parts[2], parts[3]
@@ -160,6 +154,8 @@ async def buy_product(callback: CallbackQuery, session, state: FSMContext):
     if handler is None:
         await callback.answer("Неизвестный способ оплаты", show_alert=True)
         return
+    if method == "balance":
+        return await handler(callback, session, product_id, quantity, checkout_token=parts[4])
     await handler(callback, session, product_id, quantity)
 
 
@@ -279,13 +275,11 @@ async def _prepare_checkout(callback: CallbackQuery, session, product_id: int, q
             return None
         return user, product, False
 
-    local_count = await _local_stock(session, product.id)
+    local_count = await stock_count(session, product)
     if 0 < local_count < quantity:
         await callback.answer(f"На складе доступно только {local_count} шт.", show_alert=True)
         return None
-    use_supplier = (
-        local_count == 0 and product.supplier_name == "sandromania" and bool(product.supplier_product_id)
-    )
+    use_supplier = supplier_item(product)
     if local_count < quantity and not use_supplier:
         await callback.answer("Товар временно отсутствует", show_alert=True)
         return None
@@ -516,6 +510,10 @@ async def check_payment(callback: CallbackQuery, session):
         await callback.answer("✅ Заказ уже выполнен. Данные — в разделе «Мои покупки» (/purchases).", show_alert=True)
         return
 
+    if order and order.status == "PROCESSING" and not order.recipient_username:
+        from bot.handlers.purchases import _manual_help
+        if await _manual_help(callback, session, order):
+            return
     if payment.provider == "cryptobot":
         if payment.status == "CONFIRMED":
             await callback.answer("Оплата подтверждена. Если товар ещё не пришёл, заказ обрабатывается.", show_alert=True)
@@ -650,7 +648,7 @@ async def create_crypto_order(callback: CallbackQuery, session, product_id: int,
 # Internal balance
 # ---------------------------------------------------------------------------
 
-async def create_balance_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1, *, activation=None):
+async def create_balance_order(callback: CallbackQuery, session, product_id: int, quantity: int = 1, *, activation=None, checkout_token=None):
     prepared = await _prepare_checkout(callback, session, product_id, quantity, activation=activation, method="balance")
     if not prepared:
         return
@@ -663,12 +661,17 @@ async def create_balance_order(callback: CallbackQuery, session, product_id: int
         select(User).where(User.id == user.id).with_for_update()
         .execution_options(populate_existing=True)
     )
+    checkout_key = f"wallet-{user.id}-{checkout_token}" if checkout_token else None
+    if checkout_key and await session.scalar(select(Order.id).where(Order.idempotency_key == checkout_key)):
+        return await callback.answer("Этот заказ уже оплачен. Откройте «Мои покупки».", show_alert=True)
     if round(float(user.balance), 2) < round(total_price, 2):
         await session.rollback()
         await callback.answer("Недостаточно средств на балансе. Пополните баланс в профиле.", show_alert=True)
         return
 
     order = _new_order(user, product, quantity, use_supplier, OrderStatus.PAID.value, activation)
+    if checkout_key:
+        order.idempotency_key = checkout_key
     user.balance = round(float(user.balance) - total_price, 2)
     session.add(order)
     await session.flush()
@@ -681,5 +684,8 @@ async def create_balance_order(callback: CallbackQuery, session, product_id: int
     ))
     await session.commit()
     from services.payment_service import fulfill_paid_order
+    try:
+        await callback.answer("Оплачено с баланса")
+    except Exception:
+        log.info("Checkout callback expired for order %s", order.id)
     await fulfill_paid_order(order.id, callback.bot)
-    await callback.answer("Оплачено с баланса")

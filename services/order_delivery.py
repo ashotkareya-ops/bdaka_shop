@@ -9,7 +9,8 @@ from services.shop_settings import get_shop_setting
 from database.engine import SessionLocal
 from database.models.order import Order
 from database.models.product import Product
-from database.models.digital_key import DigitalKey
+from database.models.delivery_issue import DeliveryIssue
+from services.delivery_data import sold_items
 from database.models.user import User
 
 
@@ -70,23 +71,33 @@ async def send_order_delivery(bot, order_id: int):
             from services.activations import completed_receipt
             await session.commit()
             return await completed_receipt(bot, order, user.telegram_id)
-        keys = (await session.scalars(
-            select(DigitalKey).where(DigitalKey.order_id == order.id).order_by(DigitalKey.id)
-        )).all()
-        if not keys or any(not key.code for key in keys):
+        if order.status != "COMPLETED":
             return False
-        deliveries = [key.code for key in keys]
+        deliveries = await sold_items(session, order)
+        if not deliveries:
+            issue = await session.get(DeliveryIssue, order.id)
+            if not issue or issue.state != "RESOLVED":
+                return False
+            support = await get_shop_setting(session, "shop_support_url")
+            kb = InlineKeyboardBuilder()
+            if support:
+                kb.button(text="🆘 Помощь по заказу", url=support)
+            await session.commit()
+            await bot.send_message(user.telegram_id, _receipt_text(order, product)
+                                   + "\n\nТовар передан лично администратором.",
+                                   reply_markup=kb.as_markup() if support else None)
+            return True
         delivery = deliveries[0]
         receipt = _receipt_text(order, product)
         is_link = all(_is_url(item) for item in deliveries)
         intro = ("🔑 <b>Данные по заказу " f"#{order.id}</b>\n\n")
         if len(deliveries) > 1:
             delivery_text = intro + "\n".join(
-                f"{index}. " + (item if _is_url(item) else f"<code>{escape(item)}</code>")
+                f"{index}. " + (escape(item) if _is_url(item) else f"<code>{escape(item)}</code>")
                 for index, item in enumerate(deliveries, 1)
             )
         else:
-            delivery_text = intro + (delivery if is_link else f"<code>{escape(delivery)}</code>")
+            delivery_text = intro + (escape(delivery) if is_link else f"<code>{escape(delivery)}</code>")
         support_url = (await get_shop_setting(session, "shop_support_url") or "").strip()
         keyboard = _delivery_keyboard(order.id, delivery, support_url)
         telegram_id = user.telegram_id
@@ -108,8 +119,8 @@ async def send_order_txt(bot, order_id: int, telegram_id: int):
         if not result:
             return False
         order, product, user = result
-        keys = (await session.scalars(select(DigitalKey).where(DigitalKey.order_id == order.id).order_by(DigitalKey.id))).all()
-        if not keys or any(not key.code for key in keys):
+        deliveries = await sold_items(session, order)
+        if not deliveries:
             return False
         content = (
             f"Заказ #{order.id}\n"
@@ -119,7 +130,7 @@ async def send_order_txt(bot, order_id: int, telegram_id: int):
             f"Сумма: {order.price:.2f} RUB\n"
             f"Статус: Выполнен\n"
             f"Дата: {_date_text(order.created_at)}\n\n"
-            f"Коды / ссылки активации:\n" + "\n".join(key.code for key in keys) + "\n"
+            f"Коды / ссылки активации:\n" + "\n".join(deliveries) + "\n"
         )
         filename = f"order_{order.id}.txt"
     document = BufferedInputFile(content.encode("utf-8"), filename=filename)

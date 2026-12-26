@@ -17,7 +17,7 @@ class SubscriptionMiddleware(BaseMiddleware):
             # A paid Telegram Stars order must be fulfilled even if the buyer has just left the channel.
             if event.successful_payment is not None:
                 return await handler(event, data)
-            if (event.text or "").startswith(("/start", "/paysupport")):
+            if (event.text or "").startswith(("/start", "/paysupport")) or (event.text or "").strip() == "/myid":
                 return await handler(event, data)
             # The bot may sit in the shop group (for /set_required_chat): never answer group traffic.
             if event.chat.type != "private":

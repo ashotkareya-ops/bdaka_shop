@@ -1,3 +1,4 @@
+import logging
 from aiogram.types import (
     BotCommand,
     BotCommandScopeDefault,
@@ -39,12 +40,21 @@ ADMIN_COMMANDS = BUYER_COMMANDS + [
     BotCommand(command="resend", description="Повторно отправить данные заказа"),
 ]
 
+async def configure_admin_menu(bot, uid: int, active: bool) -> bool:
+    try:
+        scope = BotCommandScopeChat(chat_id=uid)
+        if active:
+            await bot.set_my_commands(ADMIN_COMMANDS, scope=scope)
+        else:
+            await bot.delete_my_commands(scope=scope)
+        return True
+    except Exception as exc:
+        # A former admin who blocked the bot must not prevent startup or revocation.
+        logging.getLogger(__name__).warning("Telegram menu update failed (%s)", type(exc).__name__)
+        return False
+
+
 async def register_bot_commands(bot, admin_ids: set[int]):
-    # Default command menu is the buyer-facing list.
     await bot.set_my_commands(BUYER_COMMANDS, scope=BotCommandScopeDefault())
-    # Admins get an expanded list only in their own private chat.
     for admin_id in sorted(admin_ids):
-        await bot.set_my_commands(
-            ADMIN_COMMANDS,
-            scope=BotCommandScopeChat(chat_id=admin_id),
-        )
+        await configure_admin_menu(bot, admin_id, True)

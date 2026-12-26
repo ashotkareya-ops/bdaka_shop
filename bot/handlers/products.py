@@ -9,7 +9,7 @@ from sqlalchemy import select, func
 from bot.keyboards.products import buy_keyboard, unavailable_keyboard
 from bot.utils.section_media import send_section, product_banner
 from database.models.product import Product
-from database.models.digital_key import DigitalKey
+from services.delivery_data import stock_count, supplier_item
 from database.models.order import Order
 from database.models.user import User
 
@@ -112,12 +112,7 @@ async def product_details(callback: CallbackQuery, session, state: FSMContext):
         from bot.handlers.activation import begin
         return await begin(callback, session, state, product)
 
-    local_stock = await session.scalar(
-        select(func.count(DigitalKey.id)).where(
-            DigitalKey.product_id == product.id,
-            DigitalKey.status == "AVAILABLE",
-        )
-    ) or 0
+    local_stock = await stock_count(session, product)
 
     if not local_stock:
         from services.supplier_sync import refresh_price_for_display
@@ -126,7 +121,7 @@ async def product_details(callback: CallbackQuery, session, state: FSMContext):
     if local_stock:
         stock_text = f"🟢 В наличии: {local_stock} шт."
         can_buy = True
-    elif product.supplier_name == "sandromania":
+    elif supplier_item(product):
         if not product.supplier_available or product.supplier_stock == 0:
             stock_text = "🔴 Нет в наличии у поставщика"
             can_buy = False

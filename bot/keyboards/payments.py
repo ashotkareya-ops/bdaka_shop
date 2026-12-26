@@ -1,3 +1,4 @@
+import secrets
 from aiogram.utils.keyboard import InlineKeyboardBuilder
 from config.settings import settings
 
@@ -15,7 +16,7 @@ def payment_method_keyboard(product_id: int, quantity: int = 1, balance: float |
                   callback_data="balance:topup")
     else:
         label = f"💰 С баланса ({balance:.0f} ₽)" if balance is not None else "💰 С баланса"
-        kb.button(text=label, callback_data=f"buy:balance:{product_id}:{quantity}")
+        kb.button(text=label, callback_data=f"buy:balance:{product_id}:{quantity}:{secrets.token_hex(12)}")
     kb.button(text="⬅️ Назад к товару", callback_data=f"product:{product_id}")
     kb.button(text="🏠 Главное меню", callback_data="menu:home")
     kb.adjust(1)

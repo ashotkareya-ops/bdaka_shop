@@ -1,9 +1,17 @@
+import asyncio
+import secrets
 import hmac
 import logging
 from datetime import timedelta
 from html import escape
 
-from sqlalchemy import select
+from sqlalchemy import select, update
+from sqlalchemy.exc import IntegrityError
+
+from database.models.delivery_issue import DeliveryIssue
+from services import delivery_issues
+from services.delivery_data import supplier_item, valid_item, good_batch
+from suppliers.sandromania.client import SUCCESS, failure_reason, rejected
 
 from database.engine import SessionLocal
 from database.models.payment import Payment
@@ -63,13 +71,14 @@ async def _deliver(bot, order_id: int, telegram_id: int | None) -> bool:
     try:
         ok = await send_order_delivery(bot, order_id)
     except Exception:
-        log.exception("Delivery message failed for order %s", order_id)
+        log.warning("Delivery message failed for order %s", order_id)
         ok = False
     if not ok:
         await notify_admins(
             bot,
             f"⚠️ Заказ #{order_id} выполнен, но сообщение с данными покупателю не отправлено. "
-            f"Повторите отправку командой /resend {order_id}",
+            f"Покупатель — <a href='tg://user?id={telegram_id}'>{telegram_id}</a>. "
+            f"Данные сохранены. Повторите отправку командой /resend {order_id}. Новая закупка не нужна.",
         )
         if telegram_id:
             await _safe_send(
@@ -251,11 +260,46 @@ async def apply_platega_state(state: dict, external_id: str, bot) -> str:
     return status
 
 
+async def _complete(db, order, product):
+    order.status = "COMPLETED"
+    await queue_notice(db, order, product)
+    await db.execute(update(User).where(User.id == order.user_id).values(purchase_count=User.purchase_count + 1))
+    await db.commit()
+
+
+def _checked_batch(result, quantity):
+    if not isinstance(result, dict):
+        return [], "invalid"
+    status = str(result.get("status", "")).strip().lower()
+    reason = failure_reason(result)
+    if rejected(result) or reason in {"balance", "stock"}:
+        return [], reason
+    if status and status not in SUCCESS:
+        return [], "waiting" if status in {"pending", "paid", "processing"} else "rejected"
+    values = result.get("deliveries")
+    if values is None and status in SUCCESS:
+        values = [result.get("delivery") or result.get("code")]
+    if not isinstance(values, list) or not values or not all(valid_item(v) for v in values):
+        return [], "invalid"
+    if not good_batch(values, quantity):
+        return [], "incomplete"
+    return [v.strip() for v in values], None
+
+
+async def _flag_order(bot, oid, reason, supplier_ref=None):
+    try:
+        await delivery_issues.flag(bot, oid, reason, supplier_ref)
+    except Exception as exc:
+        log.error("Cannot record exception for order %s (%s)", oid, type(exc).__name__)
+        await notify_admins(bot, f"🚨 Заказ #{oid} оплачен. Ошибка сохранения выдачи. "
+                                "Сверь заказ у поставщика. Не повторяй закупку.")
+
+
 async def fulfill_paid_order(order_id: int, bot, send_telegram_delivery: bool = True):
-    """Idempotently claim and fulfil a paid order. A claimed order is never auto-purchased twice."""
+    """One claim and one supplier POST per paid order, even with concurrent callbacks."""
     async with SessionLocal() as session:
-        order = await session.scalar(select(Order).where(Order.id == order_id).with_for_update())
-        if not order or order.status != OrderStatus.PAID.value:
+        order = await session.get(Order, order_id, with_for_update=True)
+        if not order or order.status != "PAID" or await session.get(DeliveryIssue, order_id):
             return
         product = await session.get(Product, order.product_id)
         user = await session.get(User, order.user_id)
@@ -267,107 +311,90 @@ async def fulfill_paid_order(order_id: int, bot, send_telegram_delivery: bool = 
             from services.activations import queue_paid
             await queue_paid(session, order, user, bot)
             return
-        quantity = order.quantity or 1
-        keys = (await session.scalars(
-            select(DigitalKey).where(
-                DigitalKey.product_id == product.id, DigitalKey.status == "AVAILABLE"
-            ).with_for_update(skip_locked=True).limit(quantity)
-        )).all()
-        if len(keys) >= quantity:
-            for key in keys:
-                key.status = "SOLD"
-                key.order_id = order.id
-            order.status = OrderStatus.COMPLETED.value
-            await queue_notice(session, order, product)
-            user.purchase_count += 1
+        quantity = order.quantity
+        linked = supplier_item(product)
+        if linked and 1 <= quantity <= 100 and not order.supplier_order_id:
+            # Linked products always use the supplier account. Never consume old local test keys.
+            supplier_id = int(product.supplier_product_id)
+            if not order.idempotency_key:
+                order.idempotency_key = secrets.token_urlsafe(24)
+            idem = order.idempotency_key
+            order.status = "PROCESSING"
+            session.add(DeliveryIssue(order_id=order_id, state="WAITING", reason="waiting",
+                                      telegram=send_telegram_delivery))
             await session.commit()
-            if send_telegram_delivery:
-                await _deliver(bot, order_id, telegram_id)
-            await publish_purchase_notice(bot, order_id)
-            return
-
-        if keys:
-            # Do not partially fulfil a paid order. Keep it for manual reconciliation.
-            order.status = OrderStatus.PROCESSING.value
-            await session.commit()
-            await notify_admins(bot, f"⚠️ Заказ #{order_id}: запрошено {quantity} шт., локально найдено {len(keys)}. Требуется проверка остатка.")
-            if send_telegram_delivery:
-                await _safe_send(bot, telegram_id, f"Оплата заказа #{order_id} подтверждена. Проверяем наличие полного количества товара.")
-            return
-
-        if product.supplier_name != "sandromania" or not product.supplier_product_id:
-            order.status = OrderStatus.PROCESSING.value
-            await session.commit()
-            await notify_admins(bot, f"⚠️ Заказ #{order_id} оплачен, но товара «{escape(product.name)}» нет на складе и он не связан с поставщиком.")
-            if send_telegram_delivery:
-                await _safe_send(bot, telegram_id,
-                    f"Оплата заказа #{order_id} подтверждена. Товар временно недоступен, заказ передан на проверку — поддержка свяжется с вами.")
-            return
-
-        # Claim before the external call. If the process crashes, reconcile this order manually;
-        # never retry supplier purchase blindly with a fresh idempotency key.
-        order.status = OrderStatus.PROCESSING.value
-        await session.commit()
-        supplier_id = int(product.supplier_product_id)
-        idem = order.idempotency_key
-
-    try:
-        result = await SandromaniaClient().purchase_and_wait(supplier_id, idem, quantity)
-    except Exception:
-        log.exception("Supplier fulfilment failed/uncertain for paid order %s", order_id)
-        await notify_admins(bot,
-            f"⚠️ Заказ #{order_id} оплачен, но закупка у поставщика не подтверждена "
-            f"(ошибка/таймаут/нет баланса у поставщика). Проверьте заказ вручную, "
-            f"повторно не покупайте и при необходимости сделайте возврат клиенту.")
-        if send_telegram_delivery:
-            await _safe_send(bot, telegram_id,
-                f"Оплата заказа #{order_id} подтверждена. Поставка обрабатывается; поддержка проверит результат.")
-        return
-
-    deliveries = result.get("deliveries") or (
-        [result.get("delivery") or result.get("code")] if (result.get("delivery") or result.get("code")) else []
-    )
-    try:
-        async with SessionLocal() as session:
-            order = await session.scalar(select(Order).where(Order.id == order_id).with_for_update())
-            if not order or order.status != OrderStatus.PROCESSING.value:
-                return
-            order.supplier_order_id = result.get("order_id")
-            if len(deliveries) >= quantity:
-                for delivery in deliveries[:quantity]:
-                    session.add(DigitalKey(product_id=order.product_id, order_id=order.id,
-                                           code=delivery, status="SOLD"))
-                order.status = OrderStatus.COMPLETED.value
-                await queue_notice(session, order, product)
-                user = await session.get(User, order.user_id)
-                if user:
-                    user.purchase_count += 1
-                await session.commit()
-                completed = True
+            outcome = "supplier"
+        else:
+            keys = []
+            reason = "mapping"
+            if not product.supplier_name and not order.supplier_order_id and 1 <= quantity <= 100:
+                reason = "local"
+                while len(keys) < quantity:
+                    batch = (await session.scalars(
+                        select(DigitalKey).where(DigitalKey.product_id == product.id,
+                            DigitalKey.status == "AVAILABLE", DigitalKey.order_id.is_(None))
+                        .order_by(DigitalKey.id).with_for_update(skip_locked=True)
+                        .offset(len(keys)).limit(quantity - len(keys))
+                    )).all()
+                    if not batch:
+                        break
+                    for key in batch:
+                        if valid_item(key.code):
+                            keys.append(key)
+                        else:
+                            key.status = "INVALID"
+                            reason = "invalid"
+            if good_batch([k.code for k in keys], quantity):
+                for key in keys:
+                    key.status, key.order_id = "SOLD", order_id
+                await _complete(session, order, product)
+                outcome = "local"
             else:
+                order.status = "PROCESSING"
+                session.add(DeliveryIssue(order_id=order_id, state="OPEN", reason=reason,
+                                          telegram=send_telegram_delivery))
                 await session.commit()
-                completed = False
-    except Exception:
-        # The supplier already charged us and gave us the codes: never lose them.
-        log.exception("Could not store supplier delivery for order %s", order_id)
-        codes = "\n".join(f"<code>{escape(str(d))}</code>" for d in deliveries[:quantity])
-        await notify_admins(bot, f"🚨 Заказ #{order_id}: поставщик выдал данные, но сохранить их в базе не удалось. "
-                                 f"Данные клиента (отправлены ему напрямую):\n{codes}")
-        if send_telegram_delivery and deliveries:
-            await _safe_send(bot, telegram_id, f"🔑 <b>Данные по заказу #{order_id}</b>\n\n{codes}")
-        return
+                outcome = "issue"
 
-    if completed:
-        if send_telegram_delivery:
-            await _deliver(bot, order_id, telegram_id)
-        await publish_purchase_notice(bot, order_id)
+    if outcome == "issue":
+        return await delivery_issues.notify(bot, order_id)
+    if outcome == "supplier":
+        try:
+            async with asyncio.timeout(240):
+                result = await SandromaniaClient().purchase_and_wait(supplier_id, idem, quantity)
+            deliveries, reason = _checked_batch(result, quantity)
+            ref = str(result.get("order_id") or "")[:120] if isinstance(result, dict) else ""
+        except Exception as exc:
+            log.warning("Supplier order %s uncertain (%s)", order_id, type(exc).__name__)
+            reason = getattr(exc, "reason", "unknown")
+            if reason in {"unknown", "supplier_error"}:
+                hint = failure_reason({"message": str(exc)})
+                if hint in {"balance", "stock"}:
+                    reason = hint
+            return await _flag_order(bot, order_id, reason, getattr(exc, "order_id", None))
+        if reason:
+            return await _flag_order(bot, order_id, reason, ref)
+        try:
+            async with SessionLocal() as db:
+                order = await db.get(Order, order_id, with_for_update=True)
+                issue = await db.get(DeliveryIssue, order_id, with_for_update=True)
+                if not order or order.status != "PROCESSING" or not issue or issue.state != "WAITING":
+                    return
+                order.supplier_order_id = ref or None
+                db.add_all([DigitalKey(product_id=order.product_id, order_id=order_id, code=v, status="SOLD")
+                            for v in deliveries])
+                await db.flush()
+                await db.delete(issue)
+                await _complete(db, order, product)
+        except Exception as exc:
+            # Database errors may contain the entire INSERT with codes. Do not log them.
+            log.error("Could not store delivery for order %s (%s)", order_id, type(exc).__name__)
+            return await _flag_order(bot, order_id, "duplicate" if isinstance(exc, IntegrityError) else "storage", ref)
+    if send_telegram_delivery:
+        await _deliver(bot, order_id, telegram_id)
+    await publish_purchase_notice(bot, order_id)
+    if outcome == "supplier":
         await supplier_balance_watch(bot)
-    else:
-        await notify_admins(bot,
-            f"⏳ Заказ #{order_id} оплачен; поставщик принял заказ, но код ещё не выдан. Проверьте статус вручную.")
-        if send_telegram_delivery:
-            await _safe_send(bot, telegram_id,
-                f"Оплата заказа #{order_id} подтверждена. Поставщик обрабатывает заказ, код придёт отдельно.")
 
 
 # ---------------------------------------------------------------------------
@@ -539,6 +566,7 @@ async def payment_poller(bot):
     try:
         await load_pending_into_watch()
         await recover_stuck_paid_orders(bot)
+        await delivery_issues.resume(bot)
         await resume_pending_notices(bot)
     except asyncio.CancelledError:
         raise

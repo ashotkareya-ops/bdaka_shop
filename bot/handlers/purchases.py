@@ -8,7 +8,9 @@ from html import escape
 from database.models.user import User
 from database.models.order import Order
 from database.models.product import Product
-from database.models.digital_key import DigitalKey
+from database.models.delivery_issue import DeliveryIssue
+from services.delivery_data import sold_items
+from services.delivery_issues import buyer_card
 from bot.utils.section_media import send_section
 from services.order_delivery import send_order_delivery, send_order_txt, _is_url
 
@@ -23,6 +25,21 @@ async def _get_owned_order(session, telegram_id: int, order_id: int):
     )
 
 
+async def _manual_help(callback, session, order):
+    if not order or order.status not in {"PROCESSING", "COMPLETED"} or order.recipient_username:
+        return False
+    issue = await session.get(DeliveryIssue, order.id)
+    if not issue or issue.state not in {"OPEN", "REVIEW", "ARCHIVED"}:
+        return False
+    text, markup = await buyer_card(session, order)
+    if issue.state != "OPEN":
+        text = (f"🛟 <b>Заказ #{order.id}</b>\nИзвините, данные заказа требуют проверки. "
+                "Обратитесь в поддержку и укажите номер заказа. Не оплачивайте повторно.")
+    await callback.answer()
+    await callback.bot.send_message(callback.from_user.id, text, reply_markup=markup)
+    return True
+
+
 @router.callback_query(F.data == "profile:purchases")
 async def purchases(callback: CallbackQuery, session):
     user = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
@@ -30,12 +47,13 @@ async def purchases(callback: CallbackQuery, session):
         await callback.answer("Профиль не найден", show_alert=True)
         return
     rows = (await session.execute(
-        select(Order, Product).join(Product, Order.product_id == Product.id)
+        select(Order, Product, DeliveryIssue.state).join(Product, Order.product_id == Product.id)
+        .outerjoin(DeliveryIssue, DeliveryIssue.order_id == Order.id)
         .where(Order.user_id == user.id).order_by(Order.created_at.desc()).limit(15)
     )).all()
 
     kb = InlineKeyboardBuilder()
-    for order, product in rows:
+    for order, product, issue_state in rows:
         status = {
             "COMPLETED": "✅",
             "PROCESSING": "⚙️",
@@ -44,6 +62,8 @@ async def purchases(callback: CallbackQuery, session):
             "FAILED": "❌",
             "CANCELLED": "🚫",
         }.get(order.status, "📦")
+        if issue_state in {"OPEN", "REVIEW", "ARCHIVED"}:
+            status = "🛟"
         kb.button(
             text=f"{status} {(order.activation_title or product.name)[:32]} · #{order.id}",
             callback_data=f"order:open:{order.id}",
@@ -70,11 +90,12 @@ async def purchases_command(message: Message, session):
         await message.answer("Сначала нажмите /start")
         return
     rows = (await session.execute(
-        select(Order, Product).join(Product, Order.product_id == Product.id)
+        select(Order, Product, DeliveryIssue.state).join(Product, Order.product_id == Product.id)
+        .outerjoin(DeliveryIssue, DeliveryIssue.order_id == Order.id)
         .where(Order.user_id == user.id).order_by(Order.created_at.desc()).limit(15)
     )).all()
     kb = InlineKeyboardBuilder()
-    for order, product in rows:
+    for order, product, issue_state in rows:
         status = {
             "COMPLETED": "✅",
             "PROCESSING": "⚙️",
@@ -83,6 +104,8 @@ async def purchases_command(message: Message, session):
             "FAILED": "❌",
             "CANCELLED": "🚫",
         }.get(order.status, "📦")
+        if issue_state in {"OPEN", "REVIEW", "ARCHIVED"}:
+            status = "🛟"
         kb.button(
             text=f"{status} {(order.activation_title or product.name)[:32]} · #{order.id}",
             callback_data=f"order:open:{order.id}",
@@ -105,6 +128,8 @@ async def open_order_delivery(callback: CallbackQuery, session):
         await callback.answer("Некорректный номер заказа", show_alert=True)
         return
     order = await _get_owned_order(session, callback.from_user.id, order_id)
+    if await _manual_help(callback, session, order):
+        return
     if not order:
         await callback.answer("Заказ не найден", show_alert=True)
         return
@@ -144,14 +169,16 @@ async def copy_order_delivery(callback: CallbackQuery, session):
         await callback.answer("Некорректный номер заказа", show_alert=True)
         return
     order = await _get_owned_order(session, callback.from_user.id, order_id)
+    if await _manual_help(callback, session, order):
+        return
     if not order or order.status != "COMPLETED":
         await callback.answer("Заказ не найден или ещё не выполнен", show_alert=True)
         return
-    keys = (await session.scalars(select(DigitalKey).where(DigitalKey.order_id == order_id).order_by(DigitalKey.id))).all()
-    if not keys or any(not key.code for key in keys):
+    keys = await sold_items(session, order)
+    if not keys:
         await callback.answer("Данные заказа не найдены", show_alert=True)
         return
-    codes = "\n".join(f"{index}. <code>{escape(key.code)}</code>" for index, key in enumerate(keys, 1))
+    codes = "\n".join(f"{index}. <code>{escape(key)}</code>" for index, key in enumerate(keys, 1))
     await callback.message.answer(
         f"📋 <b>Данные для копирования · заказ #{order_id}</b>\n\n{codes}",
         disable_web_page_preview=True,
@@ -167,19 +194,22 @@ async def activate_order(callback: CallbackQuery, session):
         await callback.answer("Некорректный номер заказа", show_alert=True)
         return
     order = await _get_owned_order(session, callback.from_user.id, order_id)
+    if await _manual_help(callback, session, order):
+        return
     if not order or order.status != "COMPLETED":
         await callback.answer("Заказ не найден или ещё не выполнен", show_alert=True)
         return
-    key = await session.scalar(select(DigitalKey).where(DigitalKey.order_id == order_id))
-    if not key or not key.code:
+    values = await sold_items(session, order)
+    key = values[0] if values else None
+    if not key:
         await callback.answer("Данные заказа не найдены", show_alert=True)
         return
-    if _is_url(key.code):
+    if _is_url(key):
         await callback.answer("Ссылка активации находится в сообщении выше")
     else:
         await callback.message.answer(
             f"🔑 <b>Код для заказа #{order_id}</b>\n\n"
-            f"<code>{escape(key.code)}</code>\n\n"
+            f"<code>{escape(key)}</code>\n\n"
             "Скопируйте код и вставьте его на странице активации продавца."
         )
         await callback.answer()
@@ -193,6 +223,8 @@ async def download_order_txt(callback: CallbackQuery, session):
         await callback.answer("Некорректный номер заказа", show_alert=True)
         return
     order = await _get_owned_order(session, callback.from_user.id, order_id)
+    if await _manual_help(callback, session, order):
+        return
     if not order or order.status != "COMPLETED":
         await callback.answer("Заказ не найден или ещё не выполнен", show_alert=True)
         return
