@@ -1,4 +1,5 @@
 from aiogram import Router, F
+from aiogram.fsm.context import FSMContext
 from aiogram.types import Message, CallbackQuery
 from aiogram.filters import Command
 from sqlalchemy import select
@@ -53,7 +54,7 @@ async def refresh_catalog(callback: CallbackQuery, session):
     await callback.answer("Каталог обновлён")
 
 @router.callback_query(F.data.startswith("cat:"))
-async def category_products(callback: CallbackQuery, session):
+async def category_products(callback: CallbackQuery, session, state: FSMContext):
     try:
         category_id = int(callback.data.split(":")[1])
     except (ValueError, IndexError):
@@ -67,6 +68,9 @@ async def category_products(callback: CallbackQuery, session):
     if not products:
         await callback.answer("В этом разделе пока нет товаров", show_alert=True)
         return
+    if len(products) == 1 and products[0].activation_quantity and products[0].activation_prompt:
+        from bot.handlers.activation import begin
+        return await begin(callback, session, state, products[0], single=True)
     text = "Выберите товар, чтобы узнать подробности и перейти к оформлению."
     await send_section(callback.message, product_banner(products[0]), text,
                        reply_markup=products_keyboard(products))

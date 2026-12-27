@@ -28,7 +28,8 @@ async def _queue(callback, session, page):
     kb = InlineKeyboardBuilder()
     for order in orders[:PAGE]:
         icon = "🛠" if order.activation_by else "🟢"
-        kb.button(text=f"{icon} #{order.id} · @{order.recipient_username} · {order.activation_title[:22]}",
+        count = f"{order.quantity} ⭐ · " if (order.quantity or 1) > 1 else ""
+        kb.button(text=f"{icon} #{order.id} · {count}@{order.recipient_username} · {order.activation_title[:22]}",
                   callback_data=f"activate:open:{order.id}")
     if page:
         kb.button(text="⬅️ Предыдущие", callback_data=f"activate:list:{page-1}")

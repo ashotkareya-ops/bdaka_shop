@@ -9,7 +9,7 @@ class WizardNavigation(BaseMiddleware):
         if group in {"Recipient", "ProductWizard", "DeliveryDraft", "TeamInput"}:
             close = False
             if isinstance(event, CallbackQuery):
-                keep = ("myname:", "actpay:", "legal:agreement") if group == "Recipient" else ("edititem:",)
+                keep = ("myname:", "actpay:", "starqty:", "legal:agreement") if group == "Recipient" else ("edititem:",)
                 if group == "DeliveryDraft":
                     keep = ("issue:send:",)
                 if group == "TeamInput":

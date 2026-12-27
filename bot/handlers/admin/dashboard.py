@@ -235,6 +235,8 @@ async def _get_detailed_orders(session, page: int = 1, page_size: int = 5):
             if issue_state == "OPEN":
                 block += "\n🚨 <b>Проблема с выдачей</b>"
             if order.recipient_username and order.status in {"PROCESSING", "COMPLETED"} and payment and payment.status == "CONFIRMED":
+                if (order.quantity or 1) > 1:
+                    block += f"\nКоличество: <b>{order.quantity} ⭐</b>"
                 block += f"\n🎁 Получатель: <code>@{escape(order.recipient_username)}</code>"
             if order.supplier_order_id:
                 block += f"\n🔗 Заказ поставщика: <code>{escape(str(order.supplier_order_id))}</code>"
@@ -1020,6 +1022,8 @@ async def set_retail_price(message: Message, session):
     product.price = round(price, 2)
     product.manual_price = product.price
     note = "\nЦена закреплена вручную и не будет изменяться при синхронизации поставщика."
+    if product.activation_quantity:
+        note += "\nЦена указана за 1 000 ⭐."
     if product.supplier_cost is not None and price < float(product.supplier_cost):
         note += "\n⚠️ Цена ниже закупочной — вы продаёте в убыток."
     # Do not reactivate an intentionally hidden product when its price changes.
@@ -1327,7 +1331,10 @@ async def admin_product_manage(callback: CallbackQuery, session):
     price = f"{product.price:.2f} ₽"
     if product.activation_prompt:
         delivery = "Вручную по @username"
-        if product.activation_stars_only:
+        if product.activation_quantity:
+            delivery = "Количество звёзд → @username"
+            price += " за 1 000 ⭐"
+        elif product.activation_stars_only:
             from services.activations import star_amount
             price += f" · {star_amount(product.price)} ⭐"
     await callback.message.edit_text(
@@ -1402,9 +1409,10 @@ async def admin_product_price_edit(callback: CallbackQuery, state: FSMContext, s
         await callback.answer("Товар не найден", show_alert=True)
         return
     await state.set_state(ProductPriceStates.waiting_for_price)
-    await state.update_data(price_product_id=product_id)
+    await state.update_data(price_product_id=product_id, price_is_rate=product.activation_quantity)
+    unit = " за 1 000 ⭐" if product.activation_quantity else ""
     await callback.message.answer(
-        f"💰 Введи новую розничную цену для «{escape(product.name)}» в рублях.\n"
+        f"💰 Введи новую розничную цену для «{escape(product.name)}»{unit} в рублях.\n"
         f"Текущая цена: <b>{product.price:.2f} ₽</b>.\n"
         "Эта цена будет закреплена и не изменится при синхронизации. Для отмены — /cancel."
     )
@@ -1433,16 +1441,16 @@ async def admin_product_price_save(message: Message, state: FSMContext, session)
         return
     data = await state.get_data()
     product_id = data.get("price_product_id")
-    product = await session.get(Product, product_id) if product_id else None
-    if not product:
+    product = await session.get(Product, product_id, with_for_update=True) if product_id else None
+    if not product or product.activation_quantity != data.get("price_is_rate", False):
         await state.clear()
-        await message.answer("Товар не найден. Открой управление товарами ещё раз.")
+        await message.answer("Товар изменился или удалён. Открой управление товарами ещё раз.")
         return
     product.price = round(price, 2)
     product.manual_price = round(price, 2)
     await session.commit()
     await state.clear()
-    warning = ""
+    warning = "\nЦена указана за 1 000 ⭐." if product.activation_quantity else ""
     if product.supplier_cost is not None and price < float(product.supplier_cost):
         warning = "\n⚠️ Внимание: цена ниже закупочной."
     await message.answer(

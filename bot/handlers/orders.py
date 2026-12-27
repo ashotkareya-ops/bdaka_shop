@@ -21,7 +21,8 @@ from database.models.transaction import Transaction
 from database.models.user import User
 from payments.providers.platega import PlategaClient
 from services import payment_watch
-from services.activations import available, snapshot, star_amount as _stars_for_rubles, username
+from services.activations import (available, snapshot, star_amount as _stars_for_rubles, username,
+                                  activation_total, valid_quantity, quantity_line)
 from utils.timeutil import utcnow
 
 router = Router()
@@ -261,7 +262,8 @@ async def _prepare_checkout(callback: CallbackQuery, session, product_id: int, q
 
     if activation or product.activation_prompt:
         # The token comes from the user's current FSM. Never accept a name from callback_data.
-        if (not activation or quantity != 1 or activation.get("owner") != tg
+        if (not activation or not valid_quantity(product, quantity)
+                or activation.get("quantity", 1) != quantity or activation.get("owner") != tg
                 or activation.get("offer") != snapshot(product) or not activation.get("token")
                 or not username(activation.get("recipient", ""))
                 or not await available(session, product)
@@ -312,7 +314,8 @@ async def _prepare_checkout(callback: CallbackQuery, session, product_id: int, q
 def _new_order(user: User, product: Product, quantity: int, use_supplier: bool, status: str, activation=None) -> Order:
     return Order(
         user_id=user.id, product_id=product.id,
-        price=float(product.price) * quantity, quantity=quantity, status=status,
+        price=activation_total(product, quantity) if activation else float(product.price) * quantity,
+        quantity=quantity, status=status,
         idempotency_key=("activation:" + activation["token"] if activation else
                          secrets.token_urlsafe(24) if use_supplier else None),
         recipient_username=activation["recipient"] if activation else None,
@@ -342,7 +345,7 @@ async def create_stars_order(callback: CallbackQuery, session, product_id: int, 
     try:
         await callback.message.answer_invoice(
             title=product.name[:32],
-            description=(f"Заказ #{order.id} · для @{order.recipient_username} · ручная активация"
+            description=(f"Заказ #{order.id} · {quantity} шт. · для @{order.recipient_username} · ручная выдача"
                          if activation else f"BDAKA SHOP — заказ #{order.id}"),
             payload=payment.payload,
             currency="XTR",
@@ -380,7 +383,8 @@ async def validate_stars_order(query: PreCheckoutQuery, session):
         return
     if order.recipient_username:
         item = await session.get(Product, order.product_id)
-        if (not await available(session, item) or item.price != order.price
+        if (not await available(session, item) or not valid_quantity(item, order.quantity)
+                or activation_total(item, order.quantity) != order.price
                 or item.name != order.activation_title):
             return await query.answer(ok=False, error_message="Товар изменился. Откройте его заново в каталоге.")
     await query.answer(ok=True)
@@ -471,7 +475,7 @@ async def create_platega_order(callback: CallbackQuery, session, product_id: int
     if activation:
         await callback.message.answer(
             f"🧾 <b>Заказ #{order.id}</b> · {escape(product.name)}\n"
-            f"Получатель: <code>@{order.recipient_username}</code>\nК оплате: {order.price:.2f} ₽\n"
+            f"{quantity_line(order)}Получатель: <code>@{order.recipient_username}</code>\nК оплате: {order.price:.2f} ₽\n"
             "После подтверждения оплаты заказ попадёт к администратору для ручной выдачи.",
             reply_markup=invoice_keyboard(invoice["url"], order.id))
         return await callback.answer("Счёт создан")
@@ -629,7 +633,7 @@ async def create_crypto_order(callback: CallbackQuery, session, product_id: int,
     if activation:
         await callback.message.answer(
             f"🧾 <b>Заказ #{order.id}</b> · {escape(product.name)}\n"
-            f"Получатель: <code>@{order.recipient_username}</code>\n"
+            f"{quantity_line(order)}Получатель: <code>@{order.recipient_username}</code>\n"
             f"К оплате: {order.price:.2f} ₽ по курсу Crypto Bot. Счёт действует {minutes} мин.\n"
             "После подтверждения оплаты заказ попадёт к администратору для ручной выдачи.",
             reply_markup=invoice_keyboard(str(pay_url), order.id))
@@ -653,7 +657,7 @@ async def create_balance_order(callback: CallbackQuery, session, product_id: int
     if not prepared:
         return
     user, product, use_supplier = prepared
-    total_price = float(product.price) * quantity
+    total_price = activation_total(product, quantity) if activation else float(product.price) * quantity
 
     # Lock the buyer row only now. The stock check above may have committed, which
     # releases earlier locks; re-reading here closes the double-spend window.

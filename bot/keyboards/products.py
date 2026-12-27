@@ -18,6 +18,9 @@ def products_keyboard(products):
     for product in products:
         stock = _stock_label(product)
         price = f"{product.price:.2f}".rstrip("0").rstrip(".") + " ₽"
+        if product.activation_prompt and product.activation_quantity:
+            kb.button(text="✍️ Своё количество", callback_data=f"product:{product.id}")
+            continue
         if product.activation_prompt and product.activation_stars_only:
             from services.activations import star_amount
             price = f"{star_amount(product.price)} ⭐"

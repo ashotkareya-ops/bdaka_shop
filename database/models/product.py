@@ -19,6 +19,8 @@ class Product(Base):
     # A nonempty prompt enables manual fulfilment (one Telegram recipient per order).
     category_locked: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     activation_prompt: Mapped[str | None] = mapped_column(Text, nullable=True)
+    # Optional preset/custom amount before the recipient. Price is per 1000 in this mode.
+    activation_quantity: Mapped[bool] = mapped_column(Boolean, default=False, server_default=false())
     activation_stars_only: Mapped[bool] = mapped_column(Boolean, default=True, server_default=true())
 
     supplier_name: Mapped[str | None] = mapped_column(String(80), nullable=True)

@@ -1,6 +1,7 @@
 """One Telegram recipient per paid order. No background polling or automatic gifting."""
 import logging
 import math
+from decimal import Decimal, ROUND_CEILING
 import re
 from html import escape
 
@@ -15,6 +16,9 @@ from database.models.user import User
 
 log = logging.getLogger(__name__)
 RUB_PER_STAR = 0.95
+MIN_UNITS, MAX_UNITS = 50, 1_000_000
+PACKS = (50, 100, 250, 500, 1000)
+UNITS_PROMPT = "Пришлите @username получателя звёзд."
 DEFAULT_PROMPT = (
     "Введите @username получателя Telegram Premium. Можно указать себя или друга. "
     "Проверьте имя перед оплатой. После оплаты администратор активирует подписку вручную."
@@ -36,15 +40,40 @@ def username(value):
     return None
 
 
-def activation_price(product):
+def valid_quantity(product, quantity):
+    if type(quantity) is not int:
+        return False
+    return MIN_UNITS <= quantity <= MAX_UNITS if product.activation_quantity else quantity == 1
+
+
+def pack_total(rate, quantity):
+    """The rate is per 1,000 units. Round only the final quote upwards to a whole rouble."""
+    if type(quantity) is not int or not MIN_UNITS <= quantity <= MAX_UNITS:
+        raise ValueError("Invalid number of Stars")
+    return int((Decimal(str(rate)) * quantity / 1000).to_integral_value(rounding=ROUND_CEILING))
+
+
+def activation_total(product, quantity):
+    if not valid_quantity(product, quantity):
+        raise ValueError("Invalid quantity for this product")
+    return pack_total(product.price, quantity) if product.activation_quantity else product.price
+
+
+def activation_price(product, quantity=1):
+    total = activation_total(product, quantity)
     if product.activation_stars_only:
-        return f"{star_amount(product.price)} ⭐"
-    return f"{product.price:.2f} ₽"
+        return f"{star_amount(total)} ⭐"
+    return f"{total} ₽" if product.activation_quantity else f"{total:.2f} ₽"
+
+
+def quantity_line(order):
+    return f"Количество: <b>{order.quantity} ⭐</b>\n" if (order.quantity or 1) > 1 else ""
 
 
 def snapshot(product):
     return dict(product_id=product.id, category_id=product.category_id, name=product.name,
-                price=product.price, prompt=product.activation_prompt, stars=product.activation_stars_only)
+                price=product.price, prompt=product.activation_prompt, stars=product.activation_stars_only,
+                quantity_enabled=bool(product.activation_quantity))
 
 
 async def available(session, product):
@@ -83,25 +112,29 @@ def admin_card(order, buyer, payment, *, confirm=False, viewer=None):
         f"⭐ <b>Активация · заказ #{order.id}</b>\n"
         f"✅ Оплачено · {amount} · {PROVIDER_NAMES[payment.provider]}\n"
         f"Товар: <b>{escape(order.activation_title or 'Подписка')}</b>\n\n"
+        f"{quantity_line(order)}"
         f"🎁 Получатель: <code>@{escape(order.recipient_username)}</code>\n"
         f"Покупатель: {who} · <code>{buyer.telegram_id}</code>\n"
     )
+    bulk = (order.quantity or 1) > 1
     kb = InlineKeyboardBuilder()
     if order.status == "COMPLETED":
         text += "\n✅ Выполнено."
     elif not order.activation_by or order.activation_by not in settings.admins:
-        text += "\nВозьми заказ в работу перед активацией. Сверь получателя в Telegram."
+        text += ("\nВозьми заказ в работу. Перед отправкой сверь количество и получателя." if bulk
+                 else "\nВозьми заказ в работу перед активацией. Сверь получателя в Telegram.")
         kb.button(text="🙋 Взять в работу", callback_data=f"activate:take:{order.id}")
     elif viewer != order.activation_by:
         text += f"\nУже в работе у администратора <code>{order.activation_by}</code>. Не активируй повторно."
     elif confirm:
-        text += "\nПодписка уже активирована вручную? Бот только отметит заказ выполненным и сообщит покупателю."
+        text += (f"\nВы уже отправили {order.quantity} ⭐ получателю? Бот только подтвердит выдачу." if bulk
+                 else "\nПодписка уже активирована вручную? Бот только отметит заказ выполненным и сообщит покупателю.")
         kb.button(text="✅ Да, подтвердить выдачу", callback_data=f"activate:done:{order.id}")
         kb.button(text="⬅️ Назад", callback_data=f"activate:open:{order.id}")
     else:
         text += f"\nВ работе у администратора <code>{order.activation_by}</code>."
         kb.button(text="👤 Открыть получателя", url=f"https://t.me/{order.recipient_username}")
-        kb.button(text="✅ Я активировал", callback_data=f"activate:confirm:{order.id}")
+        kb.button(text="✅ Звёзды отправлены" if bulk else "✅ Я активировал", callback_data=f"activate:confirm:{order.id}")
         kb.button(text="↩️ Вернуть в очередь", callback_data=f"activate:release:{order.id}")
     kb.button(text="📋 К активациям", callback_data="activate:list:0")
     kb.adjust(1)
@@ -130,14 +163,20 @@ async def queue_paid(session, order, buyer, bot):
         await _send(bot, admin, text, reply_markup=markup)
     await _send(bot, buyer.telegram_id,
                 f"✅ <b>Заказ #{order.id} оплачен</b>\n{escape(order.activation_title)}\n"
-                f"Получатель: <code>@{escape(order.recipient_username)}</code>\n\n"
-                "Заказ передан администратору. Сообщим в этом чате, когда активация завершится. "
+                f"{quantity_line(order)}Получатель: <code>@{escape(order.recipient_username)}</code>\n\n"
+                "Заказ передан администратору. Сообщим в этом чате о выполнении заказа. "
                 "Статус доступен в /purchases.")
 
 
 async def completed_receipt(bot, order, telegram_id):
+    if (order.quantity or 1) > 1:
+        return await _send(bot, telegram_id,
+                           f"✅ <b>Выдача подтверждена · заказ #{order.id}</b>\n"
+                           f"{escape(order.activation_title or 'Telegram Stars')}\n{quantity_line(order)}"
+                           f"Получатель: <code>@{escape(order.recipient_username)}</code>\n\n"
+                           "Проверьте баланс звёзд у получателя. Вопросы по оплате — /paysupport.")
     return await _send(bot, telegram_id,
                        f"✅ <b>Активация выполнена · заказ #{order.id}</b>\n"
                        f"{escape(order.activation_title or 'Подписка')}\n"
-                       f"Получатель: <code>@{escape(order.recipient_username)}</code>\n\n"
+                       f"{quantity_line(order)}Получатель: <code>@{escape(order.recipient_username)}</code>\n\n"
                        "Проверьте подписку у получателя. Вопросы по оплате — /paysupport.")

@@ -142,7 +142,8 @@ async def open_order_delivery(callback: CallbackQuery, session):
             "PROCESSING": "Оплачено. Ждём ручной активации." if not order.activation_by
                           else "Оплачено. Администратор взял заказ в работу.",
         }.get(order.status, "Проверяем заказ.")
-        await callback.answer(f"Заказ #{order.id} для @{order.recipient_username}\n{status}", show_alert=True)
+        amount = f"{order.quantity} ⭐ · " if (order.quantity or 1) > 1 else ""
+        await callback.answer(f"Заказ #{order.id} · {amount}для @{order.recipient_username}\n{status}", show_alert=True)
         return
     if order.status != "COMPLETED":
         hints = {

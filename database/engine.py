@@ -55,6 +55,7 @@ def _migrate_existing_installation(sync_conn) -> None:
         ("catalog_position", "INTEGER NULL"),
         ("category_locked", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ("activation_prompt", "TEXT NULL"),
+        ("activation_quantity", "BOOLEAN NOT NULL DEFAULT FALSE"),
         ("activation_stars_only", "BOOLEAN NOT NULL DEFAULT TRUE"),
     ):
         if name not in columns:

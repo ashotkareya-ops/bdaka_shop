@@ -16,7 +16,7 @@ from bot.handlers.balance import clear_pending_input
 from database.models.category import Category
 from database.models.digital_key import DigitalKey
 from database.models.product import Product
-from services.activations import DEFAULT_PROMPT, SHOP_PROMPT, star_amount
+from services.activations import DEFAULT_PROMPT, SHOP_PROMPT, UNITS_PROMPT, pack_total, star_amount
 
 router = Router()
 PAGE = 9
@@ -111,12 +111,22 @@ async def _kind(target, state, *, edit=False):
         text += "Текущий текст покупателю\n" + escape(data["old"]) + "\n\n"
     text += ("Выбери способ выдачи. Для цифровых товаров внутри Telegram используется оплата Stars. "
              "Другие способы магазина подходят для товаров и услуг вне цифрового каталога.")
+    bulk = data.get("bulk", False)
+    if bulk:
+        text += ("\n\n⭐ Сначала количество звёзд, затем @username. "
+                 f"Цена за 1 000 ⭐ — {data['price']:.2f} ₽. Итого округляется вверх до рубля. "
+                 f"Например, 50 ⭐ — {pack_total(data['price'], 50)} ₽.\n"
+                 "Теперь выбери режим оплаты для ручной выдачи.")
     choices = [
-        ("⭐ Telegram Premium · по @username", f"edititem:stars:{token}"),
+        ("✅ Количество звёзд включено · выключить" if bulk else "⭐ Количество звёзд → @username",
+         f"edititem:quantity:{token}"),
+        ("⭐ По @username · оплата Stars" if bulk else "⭐ Telegram Premium · по @username",
+         f"edititem:stars:{token}"),
         ("✍️ По @username · способы магазина", f"edititem:shop:{token}"),
-        ("🔑 Выдача ключей со склада", f"edititem:keys:{token}"),
-        ("Отмена", back(pid)),
     ]
+    if not bulk:
+        choices.append(("🔑 Выдача ключей со склада", f"edititem:keys:{token}"))
+    choices.append(("Отмена", back(pid)))
     send = target.edit_text if edit else target.answer
     await send(text, reply_markup=buttons(*choices), disable_web_page_preview=True)
 
@@ -143,7 +153,8 @@ async def begin(callback: CallbackQuery, session, state: FSMContext):
         if not p or p.supplier_name:
             return await callback.answer("Для ручной выдачи создай отдельный товар без поставщика.", show_alert=True)
         await state.set_data(dict(pid=p.id, cid=p.category_id, name=p.name, price=p.price, old=p.activation_prompt,
-                                  old_stars=p.activation_stars_only, token=token))
+                                  old_stars=p.activation_stars_only, old_bulk=p.activation_quantity,
+                                  bulk=p.activation_quantity, token=token))
         await _kind(callback.message, state, edit=True)
     await callback.answer()
 
@@ -153,7 +164,11 @@ async def _preview(target, state, prompt):
     await state.update_data(prompt=prompt)
     await state.set_state(ProductWizard.review)
     price = f"{data['price']:.2f} ₽"
-    if prompt and data["kind"] == "stars":
+    if data.get("bulk"):
+        price += " за 1 000 ⭐ · сумма округляется вверх до рубля"
+        price += f"\n50 ⭐ — {pack_total(data['price'], 50)} ₽ · 250 ⭐ — {pack_total(data['price'], 250)} ₽"
+        price += "\nКоличество от 50 до 1 000 000 → @username"
+    elif prompt and data["kind"] == "stars":
         price += f" · {star_amount(data['price'])} ⭐"
     mode = {"keys": "Ключи со склада", "stars": "По @username · Telegram Stars",
             "shop": "По @username · способы магазина"}[data["kind"]]
@@ -179,7 +194,7 @@ async def input_text(message: Message, state: FSMContext):
             return await message.answer("Введи название в одну строку, до 180 символов.")
         await state.update_data(name=value)
         await state.set_state(ProductWizard.price)
-        await message.answer("Теперь отправь цену в рублях, например 990 или 990,50.",
+        await message.answer("Отправь цену в рублях. Для звёзд укажи цену за 1 000 ⭐, например 1352.",
                              reply_markup=buttons(("Отмена", "admin:products")))
     elif step == ProductWizard.price.state:
         if not re.fullmatch(r"[0-9]{1,8}([.,][0-9]{1,2})?", value) or float(value.replace(",", ".")) <= 0:
@@ -192,7 +207,7 @@ async def input_text(message: Message, state: FSMContext):
         await _preview(message, state, value)
 
 
-@router.callback_query(F.data.regexp(r"^edititem:(stars|shop|keys|default|save):[a-f0-9]{16}$"))
+@router.callback_query(F.data.regexp(r"^edititem:(stars|shop|keys|quantity|default|save):[a-f0-9]{16}$"))
 async def choose(callback: CallbackQuery, session, state: FSMContext):
     if not _is_admin_callback(callback):
         return await callback.answer("Нет доступа", show_alert=True)
@@ -204,19 +219,28 @@ async def choose(callback: CallbackQuery, session, state: FSMContext):
         return await callback.answer("Кнопка устарела. Открой товар заново.", show_alert=True)
     if action == "save":
         return await _save(callback, session, state, data)
+    bulk = bool(data.get("bulk"))
+    if action == "quantity":
+        await state.update_data(bulk=not bulk, token=secrets.token_hex(8))
+        await _kind(callback.message, state, edit=True)
+        return await callback.answer()
+    current = data.get("old") if bulk == bool(data.get("old_bulk")) else None
     if action == "default":
-        example = DEFAULT_PROMPT if data["kind"] == "stars" else SHOP_PROMPT
-        await _preview(callback.message, state, data.get("old") or example)
+        example = UNITS_PROMPT if bulk else DEFAULT_PROMPT if data["kind"] == "stars" else SHOP_PROMPT
+        await _preview(callback.message, state, current or example)
     elif action == "keys":
+        if bulk:
+            return await callback.answer("Выбери ручную выдачу.", show_alert=True)
         await state.update_data(kind=action)
         await _preview(callback.message, state, None)
     else:
         await state.update_data(kind=action)
         await state.set_state(ProductWizard.prompt)
-        example = DEFAULT_PROMPT if action == "stars" else SHOP_PROMPT
-        label = "Оставить текущий текст" if data.get("old") else "Взять пример"
+        example = UNITS_PROMPT if bulk else DEFAULT_PROMPT if action == "stars" else SHOP_PROMPT
+        label = "Оставить текущий текст" if current else "Взять пример"
+        moment = "после выбора количества звёзд" if bulk else "сразу после выбора товара"
         await callback.message.answer(
-            "✍️ Напиши сообщение покупателю. Бот покажет его сразу после выбора товара. "
+            f"✍️ Напиши сообщение покупателю. Бот покажет его {moment}. "
             "Допускаются переносы строк и эмодзи, до 1200 символов.\n\nПример\n" + example,
             reply_markup=buttons((label, "edititem:default:" + token), ("Отмена", back(data["pid"]))))
     await callback.answer()
@@ -230,6 +254,7 @@ async def _save(callback, session, state, data):
     if pid:
         p = await session.get(Product, pid, with_for_update=True)
         if (not p or p.supplier_name or p.activation_prompt != data["old"] or p.category_id != cid
+                or p.activation_quantity != data["old_bulk"]
                 or p.activation_stars_only != data["old_stars"] or p.price != data["price"]):
             return await callback.answer("Товар изменился. Открой его заново.", show_alert=True)
         if data["prompt"] and await session.scalar(select(DigitalKey.id).where(
@@ -241,6 +266,7 @@ async def _save(callback, session, state, data):
         p = Product(category_id=cid, name=data["name"], price=data["price"], manual_price=data["price"],
                     category_locked=True, is_active=True)
         session.add(p)
+    p.activation_quantity = bool(data.get("bulk") and data.get("prompt"))
     p.activation_prompt = data["prompt"]
     p.activation_stars_only = data["kind"] != "shop"
     await session.commit()
@@ -248,6 +274,8 @@ async def _save(callback, session, state, data):
     text = f"✅ <b>{escape(p.name)}</b> сохранён\n📁 {escape(cat.name)} · ID товара {p.id}"
     if not cat.is_active or not p.is_active:
         text += "\n⚠️ Проверь, что товар и категория включены в каталоге."
+    if p.activation_quantity:
+        text += f"\n⭐ Количество → @username · {p.price:.2f} ₽ за 1 000 звёзд."
     if p.activation_prompt:
         text += "\nПосле оплаты заказ появится в разделе «Оплаченные активации»."
     await callback.message.edit_text(text, reply_markup=_product_actions_keyboard(p))
