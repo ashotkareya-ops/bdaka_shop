@@ -1,4 +1,7 @@
 import logging
+from html import escape
+from services import first_topup
+from sqlalchemy.exc import IntegrityError
 from pathlib import Path
 
 from aiogram import Router
@@ -92,13 +95,20 @@ async def ensure_user(session, telegram_user, start_payload: str | None = None):
             referrer_id=referrer_id,
         )
         session.add(user)
-        await session.commit()
+        try:
+            await session.commit()
+        except IntegrityError:
+            await session.rollback()
+            user = await session.scalar(select(User).where(User.telegram_id == telegram_user.id))
+            if not user:
+                raise
     return user
 
 
-async def show_main_menu(target, user_name: str = "покупатель"):
+async def show_main_menu(target, user_name: str = "покупатель", offer=""):
     text = (
-        f"👋 Добро пожаловать в <b>BDAKA SHOP</b>, {user_name}!\n\n"
+        f"👋 Добро пожаловать в <b>BDAKA SHOP</b>, {escape(user_name or 'покупатель')}!\n\n"
+        f"{offer}"
         "<i>Выберите нужный раздел в меню ниже</i>"
     )
     await send_section(
@@ -117,8 +127,8 @@ async def start(message: Message, session):
         await show_subscription_required(message, session, start_payload, api_error, unconfigured, missing)
         return
 
-    await ensure_user(session, message.from_user, start_payload)
-    await show_main_menu(message, message.from_user.first_name)
+    user = await ensure_user(session, message.from_user, start_payload)
+    await show_main_menu(message, message.from_user.first_name, await first_topup.banner(session, user.id))
 
 
 @router.callback_query(lambda c: c.data and c.data.startswith("subscription:check"))
@@ -132,13 +142,13 @@ async def subscription_check(callback: CallbackQuery, session):
         await update_subscription_required(callback.message, session, missing, start_payload)
         return
 
-    await ensure_user(session, callback.from_user, start_payload)
+    user = await ensure_user(session, callback.from_user, start_payload)
     await callback.answer("Подписка подтверждена!")
     try:
         await callback.message.delete()
     except Exception:
         pass
-    await show_main_menu(callback.message, callback.from_user.first_name)
+    await show_main_menu(callback.message, callback.from_user.first_name, await first_topup.banner(session, user.id))
 
 
 @router.message(Command("set_required_chat"))

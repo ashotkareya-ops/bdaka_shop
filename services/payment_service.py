@@ -9,6 +9,7 @@ from sqlalchemy import select, update
 from sqlalchemy.exc import IntegrityError
 
 from database.models.delivery_issue import DeliveryIssue
+from services import first_topup
 from services import delivery_issues
 from services.delivery_data import supplier_item, valid_item, good_batch
 from suppliers.sandromania.client import SUCCESS, failure_reason, rejected
@@ -156,6 +157,12 @@ async def _process_platega_callback(data: dict, bot):
                 raise ValueError("Payment amount mismatch")
 
         if status == "CONFIRMED":
+            if order is None:
+                result = await first_topup.credit(session, payment)
+                await session.commit()
+                if result:
+                    await _safe_send(bot, *result)
+                return
             was_confirmed = payment.status == "CONFIRMED"
             if not was_confirmed:
                 payment.status = "CONFIRMED"
@@ -166,20 +173,6 @@ async def _process_platega_callback(data: dict, bot):
             if not user:
                 raise ValueError("User for payment was not found")
             telegram_id = user.telegram_id
-
-            if order is None:  # balance top-up
-                if not was_confirmed:
-                    from services.balance_service import add_balance
-                    await add_balance(session, user, float(payment.amount),
-                                      f"Пополнение баланса через Platega #{payment.id}",
-                                      transaction_type="TOPUP")
-                await session.commit()
-                if not was_confirmed:  # a webhook retry must not spam the buyer
-                    await _safe_send(
-                        bot, telegram_id,
-                        f"✅ <b>Баланс пополнен!</b>\nЗачислено: <b>{payment.amount:.2f} ₽</b>\n"
-                        f"Текущий баланс: <b>{user.balance:.2f} ₽</b>")
-                return
 
             # Money is received, so a cancelled-by-mistake order is still fulfilled.
             if order.status in (OrderStatus.PENDING.value, OrderStatus.CANCELLED.value):
@@ -192,6 +185,11 @@ async def _process_platega_callback(data: dict, bot):
             return
 
         if status in PLATEGA_FINAL_FAIL:
+            # A delayed cancellation cannot undo a confirmed wallet credit.
+            # Disputes and chargebacks still follow the normal admin review path.
+            if (order is None and status in {"CANCELLED", "CANCELED"}
+                    and (payment.status == "CONFIRMED" or payment.confirmed_at is not None)):
+                return
             payment.status = "CHARGEBACKED" if status == "CHARGEBACK" else status
             if status in {"CANCELED", "CANCELLED"} and order is not None \
                     and order.status == OrderStatus.PENDING.value:
@@ -642,21 +640,8 @@ async def _process_crypto_topup(session, payment, invoice: dict, status: str, bo
     if paid_usd != round(float(match.group(1)), 2):
         raise ValueError("Crypto Pay amount mismatch")
 
-    if payment.status == "CONFIRMED":
-        return "CONFIRMED"
-    user = await session.scalar(select(User).where(User.id == payment.user_id).with_for_update())
-    if not user:
-        raise ValueError("User for top-up payment was not found")
-    payment.status = "CONFIRMED"
-    payment.confirmed_at = utcnow()
-    from services.balance_service import add_balance
-    await add_balance(session, user, float(payment.amount),
-                      f"Пополнение через Crypto Bot #{payment.id}", transaction_type="TOPUP")
+    result = await first_topup.credit(session, payment)
     await session.commit()
-    try:
-        await bot.send_message(user.telegram_id,
-            f"✅ <b>Баланс пополнен!</b>\nЗачислено: <b>{payment.amount:.2f} ₽</b>\n"
-            f"Текущий баланс: <b>{user.balance:.2f} ₽</b>")
-    except Exception:
-        log.warning("Could not notify user about top-up %s", payment.id)
+    if result:
+        await _safe_send(bot, *result)
     return "CONFIRMED"

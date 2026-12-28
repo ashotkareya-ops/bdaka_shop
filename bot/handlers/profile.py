@@ -13,6 +13,7 @@ from sqlalchemy import select
 from database.models.user import User
 from config.settings import settings
 from bot.keyboards.profile import profile_keyboard
+from services import first_topup
 from bot.utils.section_media import send_section
 from services.shop_settings import get_shop_setting, support_username
 
@@ -91,11 +92,13 @@ AGREEMENT_TEXT = r"""📄 <b>ПОЛЬЗОВАТЕЛЬСКОЕ СОГЛАШЕНИ
 
 
 async def _send_profile(target, user, session):
+    offer = await first_topup.banner(session, user.id)
     text = (
         "👤 <b>ПРОФИЛЬ</b>\n"
         f"🆔 ID: <code>{user.telegram_id}</code>\n"
         f"💰 Баланс: <b>{user.balance:.2f} ₽</b>\n"
         f"🛍 Покупок: <b>{user.purchase_count}</b>\n\n"
+        f"{offer}"
         "Выберите нужный раздел:"
     )
     await send_section(target, "profile.webp", text, reply_markup=await profile_keyboard(session))

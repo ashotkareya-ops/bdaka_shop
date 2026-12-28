@@ -83,7 +83,7 @@ async def test_topup_credited_once_and_notified_once():
         await process_platega_callback(confirmed(amount=500), bot)
     async with SessionLocal() as s:
         user = await s.scalar(select(User))
-        assert user.balance == 500
+        assert user.balance == 550  # first deposit includes the welcome bonus
     assert len(bot.to(BUYER_TG)) == 1
 
 

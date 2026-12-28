@@ -11,7 +11,7 @@ from sqlalchemy import select
 
 from database.models.user import User
 from database.models.payment import Payment
-from services.balance_service import add_balance
+from services import first_topup
 from bot.keyboards.payments import (
     topup_amount_keyboard, topup_method_keyboard,
     topup_crypto_amount_keyboard, topup_invoice_keyboard,
@@ -21,7 +21,6 @@ from config.settings import settings
 from services import payment_watch
 from utils.ttl import TTLSet
 from utils.validators import parse_amount
-from bot.keyboards.profile import profile_keyboard
 from bot.utils.section_media import send_section
 
 router = Router()
@@ -69,12 +68,13 @@ async def _create_stars_invoice(message: Message, session, telegram_id: int, amo
     session.add(payment)
     await session.flush()
     payment.payload = f"stars-topup-{payment.id}"
+    summary = await first_topup.issue(session, payment)
     await session.commit()
 
     try:
         await message.answer_invoice(
             title="Пополнение баланса BDAKA SHOP",
-            description=f"Зачисление {amount_rub} ₽ на внутренний баланс магазина.",
+            description=summary.replace("<b>", "").replace("</b>", ""),
             payload=payment.payload,
             currency="XTR",
             prices=[LabeledPrice(label=f"Пополнение на {amount_rub} ₽", amount=stars)],
@@ -88,7 +88,7 @@ async def _create_stars_invoice(message: Message, session, telegram_id: int, amo
 
     await message.answer(
         f"⭐ Счёт создан: <b>{stars} Stars</b>\n"
-        f"На баланс будет зачислено: <b>{amount_rub} ₽</b>\n"
+        f"{summary}\n"
         f"Курс расчёта: 1 Star = {RUB_PER_STAR:.2f} ₽."
     )
 
@@ -111,6 +111,7 @@ async def _create_platega_topup(message: Message, session, telegram_id: int, amo
     session.add(payment)
     await session.flush()
     payment.payload = f"topup-{payment.id}"
+    summary = await first_topup.issue(session, payment)
     await session.commit()
 
     try:
@@ -135,16 +136,20 @@ async def _create_platega_topup(message: Message, session, telegram_id: int, amo
     await message.answer(
         f"🧾 <b>Счёт на пополнение создан</b>\n"
         f"К оплате: <b>{amount} ₽</b>\n"
+        f"{summary}\n"
         "Баланс пополнится автоматически после подтверждения оплаты Platega.",
         reply_markup=topup_invoice_keyboard(invoice["url"], payment.id),
     )
 
 
-async def _show_topup_methods(target):
+async def _show_topup_methods(target, session, telegram_id):
+    uid = await session.scalar(select(User.id).where(User.telegram_id == telegram_id))
+    promotion = await first_topup.banner(session, uid)
     await send_section(
         target,
         "wallet.webp",
         "💳 <b>ПОПОЛНЕНИЕ БАЛАНСА</b>\n\n"
+        f"{promotion}"
         "Выберите способ пополнения внутреннего баланса. Для покупок цифровых товаров "
         "внутри Telegram используйте Telegram Stars в соответствии с правилами платформы.",
         reply_markup=topup_method_keyboard(),
@@ -152,17 +157,17 @@ async def _show_topup_methods(target):
 
 
 @router.message(Command("balance"))
-async def balance_help(message: Message):
+async def balance_help(message: Message, session):
     _PENDING_TOPUP.discard(message.from_user.id)
     _PENDING_SBP.discard(message.from_user.id)
-    await _show_topup_methods(message)
+    await _show_topup_methods(message, session, message.from_user.id)
 
 
 @router.callback_query(F.data == "balance:topup")
-async def show_topup_methods(callback: CallbackQuery):
+async def show_topup_methods(callback: CallbackQuery, session):
     _PENDING_TOPUP.discard(callback.from_user.id)
     _PENDING_SBP.discard(callback.from_user.id)
-    await _show_topup_methods(callback.message)
+    await _show_topup_methods(callback.message, session, callback.from_user.id)
     await callback.answer()
 
 
@@ -472,23 +477,11 @@ async def receive_successful_stars_payment(message: Message, session):
         await message.answer("Не удалось подтвердить владельца счёта. Обратитесь в поддержку.")
         return
 
-    charge_id = successful.telegram_payment_charge_id
-    payment.status = "CONFIRMED"
-    payment.external_id = charge_id
-    payment.confirmed_at = __import__("datetime").utcnow()
-    await add_balance(
-        session,
-        user,
-        float(payment.amount),
-        f"Пополнение через Telegram Stars #{payment.id}",
-        transaction_type="TOPUP",
-    )
+    result = await first_topup.credit(session, payment,
+                                      charge_id=successful.telegram_payment_charge_id,
+                                      payer=message.from_user.id)
     await session.commit()
-    await message.answer(
-        f"✅ <b>Баланс успешно пополнен!</b>\n"
-        f"Зачислено: <b>{payment.amount:.2f} ₽</b>\n"
-        f"Текущий баланс: <b>{user.balance:.2f} ₽</b>"
-    )
+    await message.answer(result[1] if result else "Этот платёж уже был зачислен ранее.")
 
 
 @router.callback_query(F.data == "balance:profile")
@@ -497,13 +490,8 @@ async def back_to_profile(callback: CallbackQuery, session):
     _PENDING_SBP.discard(callback.from_user.id)
     user = await session.scalar(select(User).where(User.telegram_id == callback.from_user.id))
     if user:
-        await send_section(
-            callback.message,
-            "profile.webp",
-            f"👤 <b>Профиль</b>\n\nID: <code>{user.telegram_id}</code>\n"
-            f"Баланс: <b>{user.balance:.2f} ₽</b>\nПокупок: {user.purchase_count}",
-            reply_markup=await profile_keyboard(session),
-        )
+        from bot.handlers.profile import _send_profile
+        await _send_profile(callback.message, user, session)
     await callback.answer()
 
 
@@ -542,12 +530,6 @@ async def _create_crypto_topup(message: Message, session, telegram_id: int, usd:
         rub = float(usd_to_rub(usd, rate))
         if rub <= 0:
             raise ValueError("bad rate")
-        await message.answer(
-            f"💱 <b>Расчёт пополнения</b>\n"
-            f"Сумма к оплате: <b>{usd} $</b> (USD/USDT)\n"
-            f"Актуальный курс: <b>1 USD = {rate:.2f} ₽</b>\n"
-            f"На баланс поступит: <b>{rub:.2f} ₽</b>."
-        )
     except Exception:
         log.exception("Could not get USD/RUB rate for crypto top-up")
         await session.rollback()
@@ -561,6 +543,7 @@ async def _create_crypto_topup(message: Message, session, telegram_id: int, usd:
     session.add(payment)
     await session.flush()
     payment.payload = f"crypto-topup-{payment.id}-usd{usd}"
+    summary = await first_topup.issue(session, payment)
     await session.commit()
 
     try:
@@ -586,8 +569,8 @@ async def _create_crypto_topup(message: Message, session, telegram_id: int, usd:
 
     await message.answer(
         f"🪙 <b>Счёт на пополнение создан</b>\n"
-        f"К оплате: <b>{usd} $</b> (1 USDT = 1 $)\n"
-        f"Будет зачислено: <b>{rub:.2f} ₽</b> (курс {rate:.2f} ₽ за 1 $)\n"
+        f"К оплате: <b>{usd} $</b> (курс {rate:.2f} ₽ за 1 $)\n"
+        f"{summary}\n"
         "Баланс пополнится автоматически после оплаты.",
         reply_markup=topup_invoice_keyboard(str(pay_url), payment.id),
     )

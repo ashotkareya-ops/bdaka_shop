@@ -6,7 +6,7 @@ class WizardNavigation(BaseMiddleware):
     """Cancel only our own draft on unrelated navigation. Payment events are independent."""
     async def __call__(self, handler, event, data):
         group = (data.get("raw_state") or "").partition(":")[0]
-        if group in {"Recipient", "ProductWizard", "DeliveryDraft", "TeamInput"}:
+        if group in {"PromoInput", "Recipient", "ProductWizard", "DeliveryDraft", "TeamInput"}:
             close = False
             if isinstance(event, CallbackQuery):
                 keep = ("myname:", "actpay:", "starqty:", "legal:agreement") if group == "Recipient" else ("edititem:",)
@@ -14,6 +14,8 @@ class WizardNavigation(BaseMiddleware):
                     keep = ("issue:send:",)
                 if group == "TeamInput":
                     keep = ("team:",)
+                if group == "PromoInput":
+                    keep = ("pr:",)
                 close = not (event.data or "").startswith(keep)
             if isinstance(event, Message):
                 close = (event.text or "").startswith("/") and event.text.split()[0] != "/cancel"
