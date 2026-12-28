@@ -372,15 +372,8 @@ async def banner(db,uid):
         lines.append(f"Ещё предложений — {len(items)-2}.")
     if len(items)>1:
         lines.append("Для выбранной суммы и способа применим один самый выгодный бонус.")
-    else:
-        p,left=items[0]
-        example=max(50000,p.minimum)
-        bonus=reward(p,example)
-        if bonus and (left is None or left>=bonus):
-            lines.append(f"Например, {money(example)} → {money(example+bonus)} на баланс.")
     if any(p.audience=="first" and (p.minimum or p.methods!=7) for p,_ in items):
         lines.append("Первое пополнение засчитывается даже при сумме ниже порога или другом способе оплаты.")
-    lines.append("Бонус в рублях на любые товары, без срока действия.")
     return "\n".join(lines)+"\n\n"
 
 
