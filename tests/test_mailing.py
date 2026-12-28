@@ -135,7 +135,7 @@ async def test_media_and_entities(content):
         else:
             assert kwargs[content] in ("large","vid") and kwargs["caption_entities"][0].type=="bold"
         assert kwargs['parse_mode'] is None
-        assert buttons(kwargs['reply_markup'])==["menu:catalog","balance:topup","mailpref:off:news"]
+        assert buttons(kwargs['reply_markup'])==["menu:catalog","balance:topup","mailpref:close"]
 
 
 async def test_no_send_while_paused_and_restart():

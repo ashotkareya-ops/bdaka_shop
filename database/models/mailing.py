@@ -50,3 +50,14 @@ class MailPreference(Base):
     news: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     promo: Mapped[bool | None] = mapped_column(Boolean, nullable=True)
     changed: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+
+
+class MailRecall(Base):
+    """One persistent, resumable recall per mailing. No copy of customer content."""
+    __tablename__ = "shop_mail_recalls"
+    mail_id: Mapped[int] = mapped_column(ForeignKey("shop_mailings.id", ondelete="CASCADE"), primary_key=True)
+    requested_by: Mapped[int] = mapped_column(BigInteger)
+    requested_at: Mapped[datetime] = mapped_column(DateTime, default=utcnow)
+    finished_at: Mapped[datetime | None] = mapped_column(DateTime, nullable=True)
+    generation: Mapped[int] = mapped_column(Integer, default=0)
+    attempts: Mapped[int] = mapped_column(Integer, default=0)

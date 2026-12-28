@@ -19,8 +19,13 @@ SEGMENTS = {"all": "Все пользователи", "buyers": "Уже поку
 BUTTONS = {"none": "Без кнопки", "catalog": "🛍 Открыть каталог", "topup": "💳 Пополнить баланс",
            "both": "Каталог и пополнение", "url": "🔗 Открыть ссылку"}
 STATES = {"draft":"📝 Черновик", "queued":"🟢 В очереди", "paused":"⏸ Пауза",
-          "done":"✅ Завершена", "stopped":"⏹ Остановлена", "deleted":"🗑 Удалена"}
+          "done":"✅ Завершена", "stopped":"⏹ Остановлена",
+          "recalling":"🧹 Удаление у получателей", "recalled":"↩️ Отзыв завершён", "deleted":"🗑 Удалена"}
 MSK = timedelta(hours=3)
+
+
+def admin(uid):
+    return uid in settings.admins
 
 
 def owner(uid):
@@ -86,15 +91,14 @@ def summary(m):
     return title[:46] or ("Фотография" if body["media"]=="photo" else "Видео")
 
 
-def create_buttons(m, preview=False):
+def create_buttons(m):
     rows = []
     for option, target in [("catalog","menu:catalog"),("topup","balance:topup")]:
         if m.button in (option,"both"):
             rows.append([InlineKeyboardButton(text=BUTTONS[option], callback_data=target)])
     if m.button=="url":
         rows.append([InlineKeyboardButton(text=BUTTONS["url"], url=url(m.link))])
-    label = "🔕 Отключить акции" if m.kind=="promo" else "🔕 Отключить новости"
-    rows.append([InlineKeyboardButton(text=label, callback_data="mailpref:test" if preview else "mailpref:off:"+m.kind)])
+    rows.append([InlineKeyboardButton(text="✖️ Закрыть", callback_data="mailpref:close")])
     return InlineKeyboardMarkup(inline_keyboard=rows)
 
 
@@ -103,7 +107,7 @@ async def deliver(bot, m, uid, *, preview=False):
         raise PermissionError()
     body=json.loads(m.body)
     entities=[MessageEntity.model_validate(item) for item in body["entities"]]
-    options=dict(chat_id=uid,parse_mode=None,reply_markup=create_buttons(m,preview))
+    options=dict(chat_id=uid,parse_mode=None,reply_markup=create_buttons(m))
     if body["media"]=="text":
         return await bot.send_message(text=body["text"],entities=entities,**options)
     options.update(caption=body["text"] or None, caption_entities=entities)
@@ -268,11 +272,23 @@ async def control(db,uid,mid,ver,action):
 async def progress(db,m):
     counts=dict((await db.execute(select(Delivery.state,func.count()).where(
         Delivery.mail_id==m.id).group_by(Delivery.state))).all())
-    rows=[f"Получателей — <b>{m.total}</b>",f"📨 Принято Telegram — {counts.get('sent',0)}",
+    receipts = ("sent","deleting","removed","absent","expired","no_id","del_failed")
+    sent = sum(counts.get(k,0) for k in receipts)
+    rows=[f"Получателей — <b>{m.total}</b>",f"📨 Принято Telegram — {sent}",
           f"🚫 Бот недоступен — {counts.get('blocked',0)}",f"🔕 Пропущено — {counts.get('skip',0)}",
           f"⚠️ Ошибок — {counts.get('failed',0)}",f"❔ Без подтверждения — {counts.get('unknown',0)}"]
     if m.state!="done":
         rows.append(f"Не отправлено — {counts.get('waiting',0)} · в работе — {counts.get('sending',0)}")
+    if m.state in ("recalling","recalled"):
+        rows.extend(["", f"🗑 Удалено — {counts.get('removed',0)}",
+                     f"Уже отсутствует — {counts.get('absent',0)}",
+                     f"Прошло 48 часов — {counts.get('expired',0)}",
+                     f"Нет номера сообщения — {counts.get('no_id',0)}",
+                     f"Не удалось удалить — {counts.get('del_failed',0)}"])
+        if m.state=="recalling":
+            rows.append(f"Осталось проверить — {counts.get('sent',0)+counts.get('deleting',0)}")
+        if counts.get("unknown"):
+            rows.append("Для отправок без подтверждения нет номера сообщения.")
     if m.note:
         rows.append(escape(m.note))
     return "\n".join(rows)

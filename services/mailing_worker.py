@@ -8,13 +8,14 @@ from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, Tele
 from sqlalchemy import select, func, update
 
 from database.engine import SessionLocal
-from services import mailing as service
+from services import mailing as service, mail_recall as recall
 from services.mailing import Mail, Delivery
 from utils.timeutil import utcnow
 
 log=logging.getLogger(__name__)
 INTERVAL=0.15
-STALE=timedelta(minutes=3)
+STALE=recall.STALE
+ACTIVE=("queued", "recalling")
 _signal=None
 _task=None
 
@@ -26,12 +27,14 @@ def wake():
 
 async def claim(db):
     now=utcnow()
-    m=await db.scalar(select(Mail).where(Mail.bot_id==service.bot_id(),Mail.state=="queued",
+    m=await db.scalar(select(Mail).where(Mail.bot_id==service.bot_id(),Mail.state.in_(ACTIVE),
         Mail.due<=now).order_by(Mail.due,Mail.id).limit(1).with_for_update(skip_locked=True))
     if not m:
         next_due=await db.scalar(select(func.min(Mail.due)).where(
-            Mail.bot_id==service.bot_id(),Mail.state=="queued"))
+            Mail.bot_id==service.bot_id(),Mail.state.in_(ACTIVE)))
         return ("wait",max(0.5,(next_due-now).total_seconds()) if next_due else None)
+    if m.state=="recalling":
+        return await recall.claim(db,m,now)
     if not service.owner(m.author):
         m.state="paused"
         m.note="Нет действующего владельца для этой рассылки."
@@ -73,9 +76,25 @@ async def claim(db):
 async def finish(db,mid,uid,attempt,state,message_id=None,delay=0):
     m=await db.get(Mail,mid,with_for_update=True,populate_existing=True)
     row=await db.get(Delivery,(mid,uid),with_for_update=True,populate_existing=True)
-    if not row or row.state!="sending" or row.attempts!=attempt:
+    if not m or m.bot_id!=service.bot_id() or not row or row.attempts!=attempt:
+        return None
+    if row.state!="sending" and not (row.state=="unknown" and state=="sent"):
         return None
     row.state,row.changed,row.message_id=state,utcnow(),message_id
+    if m.state in ("recalling","recalled"):
+        # A concurrent send started before the recall. Capture its receipt and
+        # wake a worker waiting for late replies, keeping delete leases intact.
+        if m.state=="recalled" and state=="sent":
+            m.state="recalling"
+            m.version+=1
+        if m.state=="recalling":
+            busy=await db.scalar(select(Delivery.telegram_id).where(
+                Delivery.mail_id==mid,Delivery.state=="deleting").limit(1))
+            if not busy:
+                m.due=utcnow()
+        await db.commit()
+        wake()
+        return None
     if delay:
         m.due=utcnow()+timedelta(seconds=delay)
     m.errors=m.errors+1 if state in ("unknown","failed") else 0
@@ -99,6 +118,17 @@ async def tick(bot):
         work=await claim(db)
     if work[0]=="wait":
         return work[1]
+    if work[0]=="remove":
+        _,mid,uid,message_id,generation,attempt=work
+        result,delay=await recall.remove(bot,uid,message_id,attempt)
+        async with SessionLocal() as db:
+            await recall.finish(db,mid,uid,message_id,generation,result,delay)
+        return INTERVAL
+    if work[0]=="recalled":
+        for uid in work[1]:
+            if service.admin(uid):
+                await notify(bot,uid,work[2])
+        return INTERVAL
     if work[0]=="report":
         await notify(bot,work[1],work[2])
         return INTERVAL

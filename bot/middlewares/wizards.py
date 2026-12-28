@@ -5,6 +5,8 @@ from aiogram.types import CallbackQuery, Message
 class WizardNavigation(BaseMiddleware):
     """Cancel only our own draft on unrelated navigation. Payment events are independent."""
     async def __call__(self, handler, event, data):
+        if isinstance(event, CallbackQuery) and event.data=="mailpref:close":
+            return await handler(event, data)
         group = (data.get("raw_state") or "").partition(":")[0]
         if group in {"MailingInput", "PromoInput", "Recipient", "ProductWizard", "DeliveryDraft", "TeamInput"}:
             close = False

@@ -1,6 +1,7 @@
 from aiogram import BaseMiddleware
 from aiogram.types import InlineKeyboardMarkup, InlineKeyboardButton, Message, CallbackQuery
 from config.settings import settings
+from bot.utils.section_media import from_mailing
 from services.subscriptions import required_targets, check_required_subscriptions
 
 
@@ -50,7 +51,9 @@ class SubscriptionMiddleware(BaseMiddleware):
 
         if isinstance(event, CallbackQuery):
             await event.answer()
-            if event.message:
+            if event.message and from_mailing(event.message):
+                await event.message.answer(text, reply_markup=markup)
+            elif event.message:
                 try:
                     if getattr(event.message, "photo", None):
                         await event.message.edit_caption(caption=text, reply_markup=markup)

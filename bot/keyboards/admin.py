@@ -14,8 +14,8 @@ def admin_keyboard(*, owner=False):
     kb.button(text="🔗 Ссылки профиля", callback_data="admin:profile_links")
     kb.button(text="📦 Последние заказы", callback_data="admin:orders")
     kb.button(text="📝 Описания товаров", callback_data="admin:descriptions")
+    kb.button(text="📣 Рассылки", callback_data="bc:home")
     if owner:
-        kb.button(text="📣 Рассылки", callback_data="bc:home")
         kb.button(text="👥 Администраторы", callback_data="team:list:0")
     kb.button(text="📚 Команды администратора", callback_data="admin:commands")
     kb.adjust(1)

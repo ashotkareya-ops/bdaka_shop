@@ -60,6 +60,14 @@ async def _with_photo(banner_name: str, path: Path, call):
     return result
 
 
+def from_mailing(target):
+    # A recall must never delete a checkout screen that replaced a newsletter.
+    rows = getattr(getattr(target, "reply_markup", None), "inline_keyboard", None) or []
+    actions = [getattr(b, "callback_data", None) or "" for row in rows for b in row]
+    return (any(a in ("menu:catalog", "balance:topup") for a in actions)
+            and any(a.startswith("mailpref:") and a != "mailpref:menu" for a in actions))
+
+
 async def send_section(target: Message, banner_name: str, caption: str, reply_markup=None):
     chat_id = target.chat.id
     bot = target.bot
@@ -67,11 +75,13 @@ async def send_section(target: Message, banner_name: str, caption: str, reply_ma
 
     # User message: it is a slash command or text navigation. Remove it and replace
     # the previously displayed screen instead of stacking another message.
-    if target.from_user and not target.from_user.is_bot:
-        try:
-            await target.delete()
-        except TelegramBadRequest:
-            pass
+    command = target.from_user and not target.from_user.is_bot
+    if command or from_mailing(target):
+        if command:
+            try:
+                await target.delete()
+            except TelegramBadRequest:
+                pass
         await _delete_previous(bot, chat_id)
         if path.is_file():
             sent = await _with_photo(banner_name, path, lambda photo: bot.send_photo(
