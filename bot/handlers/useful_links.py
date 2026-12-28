@@ -14,11 +14,11 @@ def links_keyboard():
     kb = InlineKeyboardBuilder()
     kb.button(text="🛡 Гарантии", callback_data="links:guarantees")
     kb.button(text="🎧 Поддержка", callback_data="links:support")
-    kb.button(text="⭐ Отзывы", callback_data="links:reviews")
+    kb.button(text="⭐ Отзывы", url=settings.shop_reviews_url)
     kb.button(text="❗ Правила", callback_data="links:rules")
     kb.button(text="🔐 Политика конфиденциальности", callback_data="legal:privacy")
     kb.button(text="📄 Пользовательское соглашение", callback_data="legal:agreement")
-    kb.button(text="📢 Новости", callback_data="links:channel")
+    kb.button(text="📢 Новости", url=settings.shop_news_url)
     kb.button(text="💬 Чат магазина", url=settings.shop_chat_url)
     kb.button(text="🏠 Главное меню", callback_data="menu:home")
     kb.adjust(2, 2, 1, 1, 1, 1)
@@ -42,7 +42,7 @@ async def show_links(target):
         target,
         "links.webp",
         "🔗 <b>ПОЛЕЗНЫЕ ССЫЛКИ</b>\n\n"
-        "Гарантии, поддержка, отзывы, правила и канал магазина.",
+        "Гарантии, поддержка и правила покупки. Отзывы и новости открываются в темах чата магазина.",
         reply_markup=links_keyboard(),
     )
 
@@ -76,7 +76,7 @@ async def show_support(target, session):
 async def show_reviews(target):
     text = (
         "⭐ <b>ОТЗЫВЫ И ПОКУПКИ</b>\n\n"
-        "Отзывы покупателей и журнал событий магазина публикуются в отдельном Telegram-канале."
+        "Отзывы и выполненные заказы собраны в теме «reviews» чата магазина."
     )
     await send_section(target, "reviews.webp", text, reply_markup=back_keyboard(
         external_url=settings.shop_reviews_url,
@@ -101,8 +101,8 @@ async def show_rules(target, session):
 
 async def show_channel(target):
     text = (
-        "📢 <b>КАНАЛ МАГАЗИНА</b>\n\n"
-        "В канале публикуются новости магазина, наличие товаров, обновления и акции."
+        "📢 <b>НОВОСТИ МАГАЗИНА</b>\n\n"
+        "Новинки, поступления и акции ищите в теме «News» чата магазина."
     )
     await send_section(target, "links.webp", text, reply_markup=back_keyboard(
         external_url=settings.shop_news_url,
@@ -160,6 +160,6 @@ async def links_channel(callback: CallbackQuery):
 @router.callback_query(F.data == "links:channel_missing")
 async def links_channel_missing(callback: CallbackQuery):
     await callback.answer(
-        "Ссылка на канал ещё не добавлена.",
+        "Ссылка для связи ещё не добавлена.",
         show_alert=True,
     )

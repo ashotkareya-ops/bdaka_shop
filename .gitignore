@@ -11,3 +11,9 @@ logs/*.log
 backups/
 *.dump
 *.sql.gz
+.bot_polling.lock
+*.backup
+*.zip
+*.pem
+*.key
+.ruff_cache/

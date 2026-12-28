@@ -17,3 +17,27 @@ from database.models.shop_admin import ShopAdmin
 from database.models.topup_promotion import TopupPromotion, TopupOffer, PromotionChange
 
 from database.models.mailing import Mailing, MailPreference, MailRecipient
+
+# Explicit re-exports also register mapped tables for create_all().
+__all__ = [
+    "User",
+    "Category",
+    "Product",
+    "Order",
+    "Payment",
+    "Transaction",
+    "PromoCode",
+    "Referral",
+    "Supplier",
+    "DigitalKey",
+    "ShopSetting",
+    "PurchaseNotice",
+    "DeliveryIssue",
+    "ShopAdmin",
+    "TopupPromotion",
+    "TopupOffer",
+    "PromotionChange",
+    "Mailing",
+    "MailPreference",
+    "MailRecipient",
+]

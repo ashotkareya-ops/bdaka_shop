@@ -1,27 +1,43 @@
 from functools import lru_cache
 from pathlib import Path
+from typing import ClassVar
 
 from pydantic import Field, PrivateAttr
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
+# One forum. Use the same IDs for public links, membership and purchase delivery.
+# Do not read obsolete channel settings from a local .env or hosting environment.
+FORUM_CHAT = "@bdaka_chat"
+FORUM_URL = f"https://t.me/{FORUM_CHAT[1:]}"
+REVIEWS_THREAD_ID = 21
+NEWS_THREAD_ID = 30
+REVIEWS_URL = f"{FORUM_URL}/{REVIEWS_THREAD_ID}"
+NEWS_URL = f"{FORUM_URL}/{NEWS_THREAD_ID}"
+COMMUNITY_SETTINGS = {
+    "shop_chat_url": FORUM_URL,
+    "shop_reviews_url": REVIEWS_URL,
+    "shop_news_url": NEWS_URL,
+    "required_chat_url": FORUM_URL,
+    "required_chat_id": FORUM_CHAT,
+    "required_channel_url": "",
+    "required_channel_id": "",
+}
+
+
 class Settings(BaseSettings):
     bot_token: str = Field(alias="BOT_TOKEN")
-    bot_name: str = "BDAKA SHOP"
     admin_ids: str = ""
     database_url: str = Field(alias="DATABASE_URL")
-    redis_url: str = "redis://localhost:6379/0"
     currency: str = "RUB"
-    shop_reviews_url: str = "https://t.me/bdaka_reviews"
-    shop_news_url: str = "https://t.me/bdaka_store"
-    shop_chat_url: str = "https://t.me/+jBNfIlXR13RhNmUy"
+    shop_reviews_url: ClassVar[str] = REVIEWS_URL
+    shop_news_url: ClassVar[str] = NEWS_URL
+    shop_chat_url: ClassVar[str] = FORUM_URL
     shop_support_url: str = ""
 
     sandromania_base_url: str = "https://api.sandromania.shop"
     sandromania_api_key: str = ""
     sandromania_api_secret: str = ""
-    # Admin-only /simulatepay for testing the fulfilment flow without a real payment. Keep OFF in production.
-    allow_test_payments: bool = Field(default=False, alias="ALLOW_TEST_PAYMENTS")
     supplier_low_balance_rub: float = Field(default=500.0, alias="SUPPLIER_LOW_BALANCE_RUB")
     api_secret_encryption_key: str = Field(default="", alias="API_SECRET_ENCRYPTION_KEY")
     api_public_url: str = Field(default="", alias="API_PUBLIC_URL")
@@ -58,10 +74,7 @@ class Settings(BaseSettings):
     crypto_pay_testnet: bool = Field(default=False, alias="CRYPTO_PAY_TESTNET")
     # Comma-separated list, e.g. "USDT,TON,BTC". Empty = every asset enabled in your Crypto Pay app.
     crypto_pay_accepted_assets: str = Field(default="USDT,TON", alias="CRYPTO_PAY_ACCEPTED_ASSETS")
-    # Fixed USD->RUB rate for balance top-ups. 0 = use the live USDT/RUB rate from Crypto Pay.
-    crypto_usd_rub_rate: float = Field(default=0.0, alias="CRYPTO_USD_RUB_RATE")
     crypto_pay_expires_in: int = Field(default=3600, alias="CRYPTO_PAY_EXPIRES_IN")
-    crypto_pay_poll_interval: float = Field(default=15.0, alias="CRYPTO_PAY_POLL_INTERVAL")
     crypto_pay_webhook_path: str = Field(
         default="/api/payments/cryptobot/webhook", alias="CRYPTO_PAY_WEBHOOK_PATH"
     )

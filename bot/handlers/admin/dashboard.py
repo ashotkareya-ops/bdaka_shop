@@ -7,9 +7,10 @@ from aiogram.fsm.state import State, StatesGroup
 from sqlalchemy import select, text, delete, func
 from sqlalchemy.exc import IntegrityError
 import logging
+import math
 from decimal import Decimal, InvalidOperation
 from html import escape
-from config.settings import settings
+from config.settings import FORUM_URL, NEWS_URL, REVIEWS_URL, settings
 from database.models.order import Order
 from database.models.category import Category
 from database.models.product import Product
@@ -17,7 +18,8 @@ from database.models.digital_key import DigitalKey
 from database.models.delivery_issue import DeliveryIssue
 from services.delivery_data import valid_item
 from database.models.user import User
-from database.models.transaction import Transaction
+from services.balance_service import add_balance
+from services.first_topup import ADMIN_CREDIT
 from database.models.payment import Payment
 from bot.keyboards.admin import admin_keyboard
 from services.shop_settings import get_shop_setting, set_shop_setting, normalize_telegram_url
@@ -50,15 +52,16 @@ class CategoryStates(StatesGroup):
     waiting_for_rename = State()
 log = logging.getLogger(__name__)
 
+# Only the support link is independently configurable. Ignore stale edit callbacks.
 PROFILE_LINKS = {
-    "reviews": ("shop_reviews_url", "⭐ Отзывы и логи"),
-    "news": ("shop_news_url", "📢 Новости магазина"),
-    "chat": ("shop_chat_url", "💬 Чат магазина"),
     "support": ("shop_support_url", "🎧 Поддержка"),
 }
 
 def _profile_links_keyboard():
     kb = InlineKeyboardBuilder()
+    kb.button(text="💬 Чат магазина", url=FORUM_URL)
+    kb.button(text="⭐ Отзывы и покупки", url=REVIEWS_URL)
+    kb.button(text="📢 Новости", url=NEWS_URL)
     for key, (_, title) in PROFILE_LINKS.items():
         kb.button(text=f"✏️ {title}", callback_data=f"admin:profile_link:edit:{key}")
     kb.button(text="⬅️ В меню администратора", callback_data="admin:home")
@@ -71,7 +74,12 @@ async def _show_profile_links(target, session, edit=False):
     for _, (setting_key, title) in PROFILE_LINKS.items():
         value = (await get_shop_setting(session, setting_key) or "").strip()
         labels.append(f"{title}: {escape(value) if value else '— отключена'}")
-    body = "🔗 <b>Ссылки профиля</b>\n\n" + "\n".join(labels) + "\n\nСсылки на новости и чат одновременно используются для кнопок профиля и проверки обязательной подписки. Для отключения кнопки отправь 0.\n\nЕсли чат магазина приватный, добавь бота в чат и отправь там команду /set_required_chat от имени администратора магазина."
+    body = ("🔗 <b>Ссылки профиля</b>\n\n"
+            f"💬 Чат магазина — {FORUM_URL}\n"
+            f"⭐ Отзывы и покупки — {REVIEWS_URL}\n"
+            f"📢 Новости — {NEWS_URL}\n" + "\n".join(labels) +
+            "\n\nДля входа достаточно вступить в чат. Выполненные заказы публикуются в теме «reviews». "
+            "Здесь можно изменить ссылку поддержки.")
     if edit:
         await target.message.edit_text(body, reply_markup=_profile_links_keyboard())
         await target.answer()
@@ -127,15 +135,6 @@ async def admin_profile_link_save(message: Message, state: FSMContext, session):
             return
     setting_key, title = PROFILE_LINKS[key]
     await set_shop_setting(session, setting_key, value)
-    if key == "news":
-        await set_shop_setting(session, "required_channel_url", value)
-        # Public channel username is derived from the URL; clear any stale legacy ID.
-        await set_shop_setting(session, "required_channel_id", "")
-    elif key == "chat":
-        await set_shop_setting(session, "required_chat_url", value)
-        # A private invite URL does not reveal the Telegram chat ID. Capture it again
-        # with /set_required_chat inside the group instead of exposing a duplicate field.
-        await set_shop_setting(session, "required_chat_id", "")
     await state.clear()
     await message.answer(f"✅ {title}: {'отключена' if not value else escape(value)}\n\nИзменение сохранено. Открой профиль заново, чтобы увидеть обновлённую кнопку.", reply_markup=_profile_links_keyboard())
 
@@ -747,7 +746,7 @@ async def add_product(message: Message, session):
     try:
         category_id, name, price = int(parts[0]), parts[1], float(parts[2].replace(",", "."))
         category = await session.get(Category, category_id)
-        if not category or price <= 0: raise ValueError()
+        if not category or not 0.01 <= price <= 100000000: raise ValueError()
     except ValueError:
         await message.answer("Проверь ID категории и цену.")
         return
@@ -937,7 +936,7 @@ async def credit_user(message: Message, session):
         return
     try:
         telegram_id, amount = int(parts[1]), float(parts[2].replace(",", "."))
-        if amount <= 0: raise ValueError()
+        if not math.isfinite(amount) or amount < 0.01: raise ValueError()
     except ValueError:
         await message.answer("Проверьте ID и сумму.")
         return
@@ -945,9 +944,7 @@ async def credit_user(message: Message, session):
     if not user:
         await message.answer("Пользователь не найден.")
         return
-    user.balance = round(float(user.balance) + amount, 2)
-    session.add(Transaction(user_id=user.id, amount=amount, type="TOPUP",
-                            description="Пополнение баланса администратором"))
+    await add_balance(session, user, round(amount, 2), ADMIN_CREDIT)
     await session.commit()
     await message.answer(f"Начислено {amount:.2f} ₽ пользователю {telegram_id}.")
 
@@ -993,10 +990,10 @@ async def supplier_balance(message: Message):
     if not is_admin(message): return
     from suppliers.sandromania.client import SandromaniaClient
     try:
-        result = await SandromaniaClient().get_balance()
-        await message.answer(f"<b>Баланс Sandromania</b>\n<pre>{str(result)[:3500]}</pre>")
+        balance = await SandromaniaClient().get_balance_rub()
+        await message.answer(f"<b>Баланс Sandromania</b>\n{balance:.2f} ₽")
     except Exception as exc:
-        await message.answer(f"Не удалось получить баланс: {str(exc)[:800]}")
+        await message.answer(f"Не удалось получить баланс ({type(exc).__name__}). Проверь доступ к API.")
 
 
 @router.message(Command("setprice"))
@@ -1095,7 +1092,7 @@ async def sync_supplier(message: Message, session):
     except Exception as exc:
         await session.rollback()
         log.exception("Sandromania catalog sync failed")
-        await message.answer(f"Не удалось синхронизировать каталог: {str(exc)[:700]}")
+        await message.answer(f"Не удалось синхронизировать каталог: {type(exc).__name__}")
 
 
 @router.message(Command("supplierproducts"))
@@ -1122,7 +1119,7 @@ async def supplier_price_debug(message: Message):
         rows = _unwrap_catalog(payload)
     except Exception as exc:
         log.exception("Sandromania price diagnostic failed")
-        await message.answer(f"Не удалось получить каталог: {escape(str(exc)[:300])}")
+        await message.answer(f"Не удалось получить каталог: {type(exc).__name__}")
         return
 
     def get_id(row):
@@ -1774,7 +1771,7 @@ async def admin_sync_callback(callback: CallbackQuery, session):
     except Exception as exc:
         await session.rollback()
         log.exception("Sandromania catalog sync from admin panel failed")
-        await callback.message.answer(f"Не удалось синхронизировать каталог: {str(exc)[:500]}")
+        await callback.message.answer(f"Не удалось синхронизировать каталог: {type(exc).__name__}")
 
 
 @router.callback_query(F.data == "admin:home")

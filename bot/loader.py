@@ -41,9 +41,20 @@ def create_bot():
     bot.session.middleware(_add_default_close_button)
     return bot
 
+async def _ignore_shop_forum_commands(handler, event, data):
+    # Orders, keys and balances are private in every group, even after a username change.
+    message = getattr(event, "message", None) or event
+    chat = getattr(message, "chat", None)
+    if chat and chat.type != "private" and not getattr(message, "successful_payment", None):
+        return None
+    return await handler(event, data)
+
+
 def create_dispatcher():
     dp = Dispatcher()
     dp.update.middleware(DatabaseMiddleware())
+    dp.message.outer_middleware(_ignore_shop_forum_commands)
+    dp.callback_query.outer_middleware(_ignore_shop_forum_commands)
     # Count an update once even if multiple handlers decline it with SkipHandler.
     dp.message.outer_middleware(MessageFloodMiddleware())
     dp.message.outer_middleware(WizardNavigation())

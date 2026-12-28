@@ -118,34 +118,17 @@ async def product_details(callback: CallbackQuery, session, state: FSMContext):
         from services.supplier_sync import refresh_price_for_display
         await refresh_price_for_display(session, product)
 
-    if local_stock:
-        stock_text = f"🟢 В наличии: {local_stock} шт."
-        can_buy = True
-    elif supplier_item(product):
-        if not product.supplier_available or product.supplier_stock == 0:
-            stock_text = "🔴 Нет в наличии у поставщика"
-            can_buy = False
-        elif product.supplier_stock is None:
-            stock_text = "🟡 Точное количество уточняется у поставщика"
-            can_buy = False
-        else:
-            stock_text = f"🟢 В наличии у поставщика: {product.supplier_stock} шт."
-            can_buy = True
-    else:
-        stock_text = "🔴 Нет в наличии"
-        can_buy = False
-
-    sold_count = await session.scalar(
+    can_buy = bool(local_stock or (
+        supplier_item(product) and product.supplier_available and (product.supplier_stock or 0) > 0
+    ))
+    # The two scalar subqueries share a round trip, even if the user has no profile yet.
+    sold_count, balance = (await session.execute(select(
         select(func.count(Order.id)).where(
-            Order.product_id == product.id,
-            Order.status == "COMPLETED",
-        )
-    ) or 0
-
-    user = await session.scalar(
-        select(User).where(User.telegram_id == callback.from_user.id)
-    )
-    balance = float(user.balance or 0) if user else 0.0
+            Order.product_id == product.id, Order.status == "COMPLETED"
+        ).scalar_subquery(),
+        select(User.balance).where(User.telegram_id == callback.from_user.id).scalar_subquery(),
+    ))).one()
+    balance = float(balance or 0)
 
     # Header data appears once. Only the actual product instructions stay
     # inside the quote; delivery, warranty, term and stock are shown below it.

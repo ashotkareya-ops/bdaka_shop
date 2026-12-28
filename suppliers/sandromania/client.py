@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 from urllib.parse import quote
 
 from services.delivery_data import good_batch, valid_item
@@ -93,6 +94,27 @@ def rejected(data):
                or row.get("errors") or row.get("error_code") for row in envelopes(data))
 
 
+def _confirmed_delivery(data, product_id, quantity):
+    """The partner API uses approved+paid. Never treat approval alone as payment."""
+    rows = list(envelopes(data))
+    status = _find_status(data)
+    for row in rows:
+        if str(row.get("payment_status") or "").strip().lower() in (
+                "unpaid", "pending", "failed", "cancelled", "canceled", "refunded", "rejected"):
+            return False
+        for key, expected in (("product_id", product_id), ("quantity", quantity)):
+            if row.get(key) is not None and str(row[key]).strip() != str(expected):
+                raise SandromaniaAPIError("Mismatched order details", reason="unknown",
+                                          order_id=_find_order_id(data))
+    if status != "approved":
+        return status in SUCCESS
+    order = next((r for r in reversed(rows)
+                  if str(r.get("status", "")).lower().strip() == "approved"), {})
+    return bool(_find_order_id(data) and str(order.get("payment_status", "")).lower().strip() == "paid"
+                and order.get("product_id") is not None and order.get("quantity") is not None
+                and order.get("payment_source", "partner_balance") == "partner_balance")
+
+
 def _find_deliveries(data):
     # Only inspect order/fulfilment fields, never docs, support, product or payment metadata.
     codes = {"cdk", "cdks", "code", "codes", "key", "keys", "activation_code", "license_key",
@@ -127,6 +149,14 @@ def _find_deliveries(data):
         elif inside and isinstance(row, str) and row.strip():
             found.append(row.strip())
     gather(data)
+    # This field duplicates delivery in the partner API. Never count the same unit twice.
+    for row in reversed(list(envelopes(data))):
+        text = row.get("delivery_text")
+        if isinstance(text, str) and text.strip():
+            items = [line.strip() for line in text.splitlines() if line.strip()]
+            if found and found != items:
+                raise SandromaniaAPIError("Inconsistent delivery data", reason="invalid")
+            return items
     return list(dict.fromkeys(found))
 
 
@@ -172,9 +202,6 @@ class SandromaniaClient:
                                       order_id=_find_order_id(data))
         return data
 
-    async def health(self):
-        return await self._request("GET", "/api/v1/health")
-
     async def get_products(self):
         return await self._request("GET", "/api/v1/products")
 
@@ -187,14 +214,19 @@ class SandromaniaClient:
         if not isinstance(data, dict):
             raise SandromaniaAPIError("Unexpected Sandromania balance response")
         currency = _find_value(data, ("currency", "asset"))
-        amount = _find_value(data, ("balance", "available_balance", "amount", "available"))
+        amount = _find_value(data, ("balance_rub",))
+        if amount is None:
+            amount = _find_value(data, ("balance", "available_balance", "amount", "available"))
         if amount is None:
             raise SandromaniaAPIError("Balance amount is missing in Sandromania response")
         if currency and str(currency).upper() not in {"RUB", "RUR"}:
             raise SandromaniaAPIError(f"Unsupported supplier balance currency: {currency}")
         try:
-            return float(amount)
-        except (TypeError, ValueError) as exc:
+            value = float(amount)
+            if isinstance(amount, bool) or not math.isfinite(value):
+                raise ValueError
+            return value
+        except (TypeError, ValueError, OverflowError) as exc:
             raise SandromaniaAPIError("Invalid supplier balance amount") from exc
 
     async def create_order(self, supplier_product_id: int, quantity: int, idempotency_key: str):
@@ -224,7 +256,8 @@ class SandromaniaClient:
                 raise SandromaniaAPIError("Supplier declined", reason=reason, order_id=order_id)
             if _find_order_id(current) not in (None, order_id):
                 raise SandromaniaAPIError("Mismatched supplier order", reason="unknown", order_id=order_id)
-            if status in SUCCESS:
+            ready = _confirmed_delivery(current, supplier_product_id, quantity)
+            if ready:
                 try:
                     values = _find_deliveries(current)
                 except SandromaniaAPIError as exc:
@@ -240,7 +273,7 @@ class SandromaniaClient:
                     raise SandromaniaAPIError("Incomplete delivery", reason="incomplete", order_id=order_id)
             if not order_id or attempt == attempts:
                 break
-            if status not in SUCCESS or attempt:
+            if not ready or attempt:
                 await asyncio.sleep(settings.sandromania_poll_interval)
             try:
                 current = await self.get_order(order_id)

@@ -17,20 +17,6 @@ services:
     networks:
       - internal
 
-  redis:
-    image: redis:7-alpine
-    restart: unless-stopped
-    command: ["redis-server", "--appendonly", "yes"]
-    volumes:
-      - redis_data:/data
-    healthcheck:
-      test: ["CMD", "redis-cli", "ping"]
-      interval: 10s
-      timeout: 3s
-      retries: 5
-    networks:
-      - internal
-
   bot:
     build:
       context: .
@@ -41,8 +27,6 @@ services:
     depends_on:
       db:
         condition: service_healthy
-      redis:
-        condition: service_healthy
     init: true
     stop_grace_period: 30s
     networks:
@@ -50,7 +34,6 @@ services:
 
 volumes:
   postgres_data:
-  redis_data:
 
 networks:
   internal:

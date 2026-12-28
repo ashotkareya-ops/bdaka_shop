@@ -30,11 +30,11 @@ async def subscription_keyboard(session, missing: list[str] | None = None, start
     targets = await required_targets(session)
     for title, _, url in targets:
         if url and (not missing_set or title in missing_set):
-            kb.button(text=f"Подписаться: {title}", url=url)
+            kb.button(text="💬 Вступить в чат", url=url)
     callback_data = "subscription:check"
     if start_payload and start_payload.startswith("ref_"):
         callback_data = f"subscription:check:{start_payload}"
-    kb.button(text="🔄 Проверить подписку", callback_data=callback_data)
+    kb.button(text="🔄 Проверить участие", callback_data=callback_data)
     kb.adjust(1)
     return kb.as_markup()
 
@@ -49,7 +49,7 @@ async def show_subscription_required(target, session, start_payload: str | None 
                                      missing: list[str] | None = None):
     text = (
         "👋 Добро пожаловать в <b>BDAKA SHOP</b>!\n\n"
-        "Чтобы пользоваться ботом, подпишитесь на новости магазина и вступите в чат магазина."
+        "Чтобы пользоваться ботом, вступите в чат магазина и нажмите «Проверить участие»."
     )
     markup = await subscription_keyboard(session, missing, start_payload)
     if SUBSCRIPTION_BANNER.is_file():
@@ -62,7 +62,7 @@ async def update_subscription_required(message, session, missing: list[str], sta
     """Refresh the existing gate message, showing only links the user still needs."""
     text = (
         "👋 Добро пожаловать в <b>BDAKA SHOP</b>!\n\n"
-        "Чтобы пользоваться ботом, подпишитесь на новости магазина и вступите в чат магазина."
+        "Чтобы пользоваться ботом, вступите в чат магазина и нажмите «Проверить участие»."
     )
     markup = await subscription_keyboard(session, missing, start_payload)
     try:
@@ -143,27 +143,12 @@ async def subscription_check(callback: CallbackQuery, session):
         return
 
     user = await ensure_user(session, callback.from_user, start_payload)
-    await callback.answer("Подписка подтверждена!")
+    await callback.answer("Участие подтверждено!")
     try:
         await callback.message.delete()
     except Exception:
         pass
     await show_main_menu(callback.message, callback.from_user.first_name, await first_topup.banner(session, user.id))
-
-
-@router.message(Command("set_required_chat"))
-async def set_required_chat_from_group(message: Message, session):
-    """Admin-only: run this command inside the private/public store group once."""
-    from config.settings import settings
-    from services.shop_settings import set_shop_setting
-
-    if not message.from_user or message.from_user.id not in settings.admins:
-        return
-    if message.chat.type not in {"group", "supergroup"}:
-        await message.answer("Эту команду нужно отправить непосредственно в чате магазина.")
-        return
-    await set_shop_setting(session, "required_chat_id", str(message.chat.id))
-    await message.answer("✅ ID чата магазина сохранён. Теперь подписка на чат будет проверяться по этой группе.")
 
 
 @router.message(Command("help"))

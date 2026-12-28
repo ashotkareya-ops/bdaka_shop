@@ -3,22 +3,12 @@ import time
 
 from sqlalchemy import select
 
-from config.settings import settings
+from config.settings import COMMUNITY_SETTINGS, settings
 from database.models.shop_setting import ShopSetting
 
-DEFAULTS = {
-    "required_channel_id": "",
-    "required_channel_url": settings.shop_news_url,
-    "required_chat_id": "",
-    "required_chat_url": settings.shop_chat_url,
-    "shop_news_url": settings.shop_news_url,
-    "shop_chat_url": settings.shop_chat_url,
-    "shop_support_url": settings.shop_support_url,
-    "shop_reviews_url": settings.shop_reviews_url,
-}
+DEFAULTS = {"shop_support_url": settings.shop_support_url}
 
-# Settings are read on almost every screen (profile links, support button, subscription gate).
-# A short cache removes those queries; set_shop_setting() updates it immediately.
+# Only editable settings need database reads.
 _CACHE_TTL = 30.0
 _CACHE: dict[str, tuple[float, str | None]] = {}
 
@@ -28,12 +18,13 @@ def clear_cache() -> None:
 
 
 async def get_shop_setting(session, key: str) -> str:
+    if key in COMMUNITY_SETTINGS:
+        return COMMUNITY_SETTINGS[key]
     now = time.monotonic()
     cached = _CACHE.get(key)
     if cached and cached[0] > now:
         value = cached[1]
     elif key in DEFAULTS:
-        # The subscription gate and profile read several of the same settings together.
         # Only load the small fixed set of public settings, never arbitrary keys.
         missing = [k for k in DEFAULTS if _CACHE.get(k, (0.0, None))[0] <= now]
         rows = await session.execute(
@@ -52,6 +43,8 @@ async def get_shop_setting(session, key: str) -> str:
 
 
 async def set_shop_setting(session, key: str, value: str) -> None:
+    if key in COMMUNITY_SETTINGS:
+        raise ValueError("Ссылки на чат и его темы заданы в config/settings.py.")
     setting = await session.get(ShopSetting, key)
     if setting:
         setting.value = value

@@ -1,10 +1,5 @@
 from sqlalchemy import select
-from database.models.category import Category
 from database.models.product import Product
-
-
-async def get_categories(session):
-    return (await session.scalars(select(Category).where(Category.is_active.is_(True)))).all()
 
 
 def catalog_order():

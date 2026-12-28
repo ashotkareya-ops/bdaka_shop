@@ -3,7 +3,7 @@ from aiohttp import web
 from config.settings import settings
 from services.payment_service import (
     verify_callback_headers, process_platega_callback, process_cryptobot_invoice,
-    UnknownTransaction, callback_confirmed_by_api,
+    UnknownTransaction, platega_status, verified_platega_state,
 )
 from payments.providers.cryptobot import verify_webhook_signature
 
@@ -28,13 +28,13 @@ def create_payment_app(bot):
             log.info("Platega webhook: request without transaction id ignored")
             return web.Response(status=200)
         external_id = str(data.get("transactionId") or data.get("transaction_id") or data.get("id"))
-        if str(data.get("status") or "").upper() == "CONFIRMED" and settings.platega_verify_callback:
-            if await callback_confirmed_by_api(external_id) is False:
-                # Platega itself does not (yet) say CONFIRMED: forged callback or a race. Ask for a retry.
-                log.warning("Platega callback for %s says CONFIRMED but the API disagrees", external_id)
+        verified_state = None
+        if platega_status(data) == "CONFIRMED" and settings.platega_verify_callback:
+            verified_state = await verified_platega_state(external_id)
+            if verified_state is None:
                 raise web.HTTPServiceUnavailable(text="Payment is not confirmed yet")
         try:
-            await process_platega_callback(data, bot)
+            await process_platega_callback(data, bot, verified_state=verified_state)
         except UnknownTransaction as exc:
             # Not our transaction (e.g. same merchant used by another project): stop retries.
             log.warning("Ignored Platega callback: %s (%s)", exc, data.get("id"))

@@ -2,6 +2,7 @@ import asyncio
 import secrets
 import hmac
 import logging
+import math
 from datetime import timedelta
 from html import escape
 
@@ -90,18 +91,75 @@ async def _deliver(bot, order_id: int, telegram_id: int | None) -> bool:
     return ok
 
 
-async def _process_platega_callback(data: dict, bot):
+def _validate_platega_data(data, payment, order):
+    details = data.get("paymentDetails") or data.get("payment_details") or {}
+    if not isinstance(details, dict):
+        raise ValueError("Invalid payment details")
+    callback_payload = data.get("payload")
+    expected_payload = payment.payload or (f"order-{order.id}" if order else "")
+    if callback_payload not in (None, "") and str(callback_payload) != expected_payload:
+        raise ValueError("Payment payload mismatch")
+
+    callback_currency = details.get("currency") or data.get("currency")
+    if callback_currency and str(callback_currency).upper() != settings.currency.upper():
+        raise ValueError("Payment currency mismatch")
+
+    callback_amount = details.get("amount", data.get("amount"))
+    if callback_amount not in (None, ""):
+        try:
+            received_amount = round(float(callback_amount), 2)
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("Invalid payment amount")
+        expected_amount = round(float(payment.amount), 2)
+        # Platega may add the payer-side commission to paymentDetails.amount.
+        # Accept either the invoice amount itself or invoice + the exact
+        # commission reported by Platega; never accept an arbitrary overpayment.
+        commission = data.get("comission", data.get("commission"))
+        try:
+            commission_amount = round(float(commission), 2) if commission not in (None, "") else 0.0
+        except (TypeError, ValueError, OverflowError):
+            raise ValueError("Invalid payment commission")
+        if (not math.isfinite(received_amount) or not math.isfinite(commission_amount)
+                or received_amount <= 0 or isinstance(callback_amount, bool)):
+            raise ValueError("Invalid payment amount")
+        amount_matches = received_amount == expected_amount
+        amount_matches_with_fee = (
+            commission_amount > 0
+            and round(received_amount - commission_amount, 2) == expected_amount
+        )
+        if not (amount_matches or amount_matches_with_fee):
+            log.error(
+                "Platega amount mismatch: payment=%s expected=%s received=%s commission=%s",
+                payment.id, expected_amount, received_amount, commission_amount,
+            )
+            raise ValueError("Payment amount mismatch")
+
+    return callback_amount not in (None, "")
+
+
+def platega_status(data):
+    return str(data.get("status") or data.get("state") or "").upper()
+
+
+def check_platega_id(data, expected):
+    if not isinstance(data, dict):
+        raise ValueError("Invalid payment status response")
+    actual = data.get("transactionId") or data.get("transaction_id") or data.get("id")
+    if actual not in (None, "") and str(actual) != str(expected):
+        raise ValueError("Platega transaction mismatch")
+
+
+async def _process_platega_callback(data: dict, bot, verified_state=None):
     """Apply a Platega callback / status response idempotently.
 
     Safe to call many times (webhook retries, the poller and the "check payment"
     button can all race): payment and order rows are locked and fulfilment is
     claimed exactly once.
     """
-    details = data.get("paymentDetails") or data.get("payment_details") or {}
     external_id = str(
         data.get("transactionId") or data.get("transaction_id") or data.get("id") or ""
     )
-    status = str(data.get("status") or data.get("state") or "").upper()
+    status = platega_status(data)
     if not external_id or not status:
         raise ValueError("Callback is missing transaction id/status")
     log.info("Platega event: transaction=%s status=%s", external_id, status)
@@ -120,41 +178,11 @@ async def _process_platega_callback(data: dict, bot):
             if not order:
                 raise ValueError("Order for payment was not found")
 
-        callback_payload = data.get("payload")
-        expected_payload = payment.payload or (f"order-{order.id}" if order else "")
-        if callback_payload not in (None, "") and str(callback_payload) != expected_payload:
-            raise ValueError("Payment payload mismatch")
-
-        callback_currency = details.get("currency") or data.get("currency")
-        if callback_currency and str(callback_currency).upper() != settings.currency.upper():
-            raise ValueError("Payment currency mismatch")
-
-        callback_amount = details.get("amount", data.get("amount"))
-        if callback_amount not in (None, ""):
-            try:
-                received_amount = round(float(callback_amount), 2)
-            except (TypeError, ValueError):
-                raise ValueError("Invalid payment amount")
-            expected_amount = round(float(payment.amount), 2)
-            # Platega may add the payer-side commission to paymentDetails.amount.
-            # Accept either the invoice amount itself or invoice + the exact
-            # commission reported by Platega; never accept an arbitrary overpayment.
-            commission = data.get("comission", data.get("commission"))
-            try:
-                commission_amount = round(float(commission), 2) if commission not in (None, "") else 0.0
-            except (TypeError, ValueError):
-                raise ValueError("Invalid payment commission")
-            amount_matches = received_amount == expected_amount
-            amount_matches_with_fee = (
-                commission_amount > 0
-                and round(received_amount - commission_amount, 2) == expected_amount
-            )
-            if not (amount_matches or amount_matches_with_fee):
-                log.error(
-                    "Platega amount mismatch: payment=%s expected=%s received=%s commission=%s",
-                    payment.id, expected_amount, received_amount, commission_amount,
-                )
-                raise ValueError("Payment amount mismatch")
+        has_amount = _validate_platega_data(data, payment, order)
+        if verified_state is not None:
+            has_amount = _validate_platega_data(verified_state, payment, order) or has_amount
+        if status == "CONFIRMED" and not has_amount:
+            raise ValueError("Payment amount missing")
 
         if status == "CONFIRMED":
             if order is None:
@@ -208,53 +236,32 @@ async def _process_platega_callback(data: dict, bot):
         await session.commit()
 
 
-async def process_platega_callback(data: dict, bot):
-    await _process_platega_callback(data, bot)
-    status = str(data.get("status") or data.get("state") or "").upper()
+async def process_platega_callback(data: dict, bot, *, verified_state=None):
+    await _process_platega_callback(data, bot, verified_state)
+    status = platega_status(data)
     if status == "CONFIRMED" or status in PLATEGA_FINAL_FAIL:
         from services import payment_watch
         payment_watch.unwatch(str(data.get("transactionId") or data.get("transaction_id") or data.get("id") or ""))
 
 
-async def callback_confirmed_by_api(external_id: str) -> bool | None:
-    """True/False = Platega's API says CONFIRMED / something else. None = could not tell (fail open)."""
+async def verified_platega_state(external_id):
+    """A temporary provider outage defers fulfilment to a retry or the payment poller."""
     from payments.providers.platega import PlategaClient
     try:
         state = await PlategaClient().get_transaction(external_id)
-    except Exception:
-        log.warning("Could not verify Platega callback %s through the API; trusting the signed callback",
-                    external_id, exc_info=True)
+        check_platega_id(state, external_id)
+    except Exception as exc:
+        log.warning("Platega confirmation unavailable (%s)", type(exc).__name__)
         return None
-    status = str(state.get("status") or state.get("state") or "").upper()
-    if not status:
-        return None
-    return status == "CONFIRMED"
+    return state if platega_status(state) == "CONFIRMED" else None
 
 
 async def apply_platega_state(state: dict, external_id: str, bot) -> str:
-    """Feed a GET /transaction/{id} response through the same code path as a callback."""
-    status = str(state.get("status") or state.get("state") or "").upper()
-    if status not in {"CONFIRMED"} | PLATEGA_FINAL_FAIL:
-        return status
-    details = state.get("paymentDetails") or state.get("payment_details") or {}
-    data = {
-        "id": str(state.get("transactionId") or state.get("transaction_id") or state.get("id") or external_id),
-        "status": status,
-    }
-    if state.get("payload"):
-        data["payload"] = state["payload"]
-    amount = details.get("amount", state.get("amount"))
-    currency = details.get("currency", state.get("currency"))
-    if amount not in (None, ""):
-        data["amount"] = amount
-    if currency not in (None, ""):
-        data["currency"] = currency
-    commission = state.get("comission", state.get("commission"))
-    if commission not in (None, ""):
-        data["comission"] = commission
-    if state.get("comissionType") is not None:
-        data["comissionType"] = state["comissionType"]
-    await process_platega_callback(data, bot)
+    """Process a response only for the transaction requested by this check."""
+    check_platega_id(state, external_id)
+    status = platega_status(state)
+    if status == "CONFIRMED" or status in PLATEGA_FINAL_FAIL:
+        await process_platega_callback(dict(state, transactionId=str(external_id)), bot)
     return status
 
 
@@ -406,6 +413,8 @@ async def process_cryptobot_invoice(invoice: dict, bot) -> str:
     order rows are locked and fulfilment is claimed exactly once.
     Returns the resulting payment status.
     """
+    if not isinstance(invoice, dict):
+        raise ValueError("Invalid Crypto Pay invoice")
     invoice_id = str(invoice.get("invoice_id") or "")
     status = str(invoice.get("status") or "").lower()
     if not invoice_id or not status:
@@ -435,17 +444,17 @@ async def process_cryptobot_invoice(invoice: dict, bot) -> str:
             # Never trust the status alone: the invoice must be ours and for the exact amount.
             if str(invoice.get("payload") or "") != (payment.payload or ""):
                 raise ValueError("Crypto Pay payload mismatch")
-            if order.recipient_username and invoice.get("currency_type", "fiat") != "fiat":
-                raise ValueError("Expected fiat invoice for activation")
-            if str(invoice.get("currency_type") or "fiat") == "fiat":
-                if str(invoice.get("fiat") or "").upper() != settings.currency.upper():
-                    raise ValueError("Crypto Pay currency mismatch")
-                try:
-                    paid_amount = round(float(invoice.get("amount")), 2)
-                except (TypeError, ValueError):
-                    raise ValueError("Invalid Crypto Pay amount")
-                if paid_amount != round(float(payment.amount), 2):
-                    raise ValueError("Crypto Pay amount mismatch")
+            # Every order invoice is denominated in fiat, even when paid in a crypto asset.
+            if (str(invoice.get("currency_type") or "fiat").lower() != "fiat"
+                    or str(invoice.get("fiat") or "").upper() != settings.currency.upper()):
+                raise ValueError("Crypto Pay currency mismatch")
+            try:
+                paid_amount = round(float(invoice.get("amount")), 2)
+            except (TypeError, ValueError, OverflowError):
+                raise ValueError("Invalid Crypto Pay amount")
+            if (not math.isfinite(paid_amount) or isinstance(invoice.get("amount"), bool)
+                    or paid_amount <= 0 or paid_amount != round(float(payment.amount), 2)):
+                raise ValueError("Crypto Pay amount mismatch")
             if payment.status != "CONFIRMED":
                 payment.status = "CONFIRMED"
                 payment.confirmed_at = utcnow()
@@ -559,7 +568,6 @@ async def poll_watched_payments(bot):
 
 async def payment_poller(bot):
     """Background loop. Idle = zero database traffic, so a serverless DB can go to sleep."""
-    import asyncio
     import time
     try:
         await load_pending_into_watch()
@@ -586,9 +594,6 @@ async def payment_poller(bot):
         await asyncio.sleep(max(5.0, settings.payment_poll_interval))
 
 
-crypto_payment_poller = payment_poller  # backwards-compatible name
-
-
 _last_balance_check = 0.0
 _last_balance_alert = 0.0
 
@@ -604,7 +609,7 @@ async def supplier_balance_watch(bot, force: bool = False):
     try:
         balance = await SandromaniaClient().get_balance_rub()
     except Exception as exc:
-        log.warning("Could not read Sandromania balance (%s): %s", type(exc).__name__, exc)
+        log.warning("Could not read Sandromania balance (%s)", type(exc).__name__)
         return
     if balance < settings.supplier_low_balance_rub and (
         not _last_balance_alert or now - _last_balance_alert > 6 * 3600
@@ -637,7 +642,7 @@ async def _process_crypto_topup(session, payment, invoice: dict, status: str, bo
         paid_usd = round(float(invoice.get("amount")), 2)
     except (TypeError, ValueError):
         raise ValueError("Invalid Crypto Pay amount")
-    if paid_usd != round(float(match.group(1)), 2):
+    if isinstance(invoice.get("amount"), bool) or paid_usd != round(float(match.group(1)), 2):
         raise ValueError("Crypto Pay amount mismatch")
 
     result = await first_topup.credit(session, payment)

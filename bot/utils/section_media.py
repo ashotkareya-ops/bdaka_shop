@@ -7,6 +7,15 @@ BANNER_DIR = PROJECT_ROOT / "assets" / "banners"
 
 # One active screen per private chat. The screen is also edited on callback navigation.
 _ACTIVE_SCREENS: dict[int, int] = {}
+_MAX_SCREENS = 10000
+
+
+def _track(chat_id, message_id):
+    _ACTIVE_SCREENS.pop(chat_id, None)
+    if len(_ACTIVE_SCREENS) >= _MAX_SCREENS:
+        _ACTIVE_SCREENS.pop(next(iter(_ACTIVE_SCREENS)))
+    _ACTIVE_SCREENS[chat_id] = message_id
+
 
 def product_banner(product) -> str:
     name = str(getattr(product, "name", "")).casefold()
@@ -30,7 +39,7 @@ async def _delete_previous(bot, chat_id: int, keep_message_id: int | None = None
         except TelegramBadRequest:
             pass
     if keep_message_id is not None:
-        _ACTIVE_SCREENS[chat_id] = keep_message_id
+        _track(chat_id, keep_message_id)
     else:
         _ACTIVE_SCREENS.pop(chat_id, None)
 
@@ -88,7 +97,7 @@ async def send_section(target: Message, banner_name: str, caption: str, reply_ma
                 chat_id=chat_id, photo=photo, caption=caption, reply_markup=reply_markup))
         else:
             sent = await bot.send_message(chat_id=chat_id, text=caption, reply_markup=reply_markup)
-        _ACTIVE_SCREENS[chat_id] = sent.message_id
+        _track(chat_id, sent.message_id)
         return sent
 
     # Callback from a bot screen: remove any older tracked screen, then edit
@@ -113,7 +122,7 @@ async def send_section(target: Message, banner_name: str, caption: str, reply_ma
                 chat_id=chat_id, message_id=target.message_id,
                 text=caption, reply_markup=reply_markup,
             )
-        _ACTIVE_SCREENS[chat_id] = target.message_id
+        _track(chat_id, target.message_id)
         return edited
     except TelegramBadRequest:
         # For example: a legacy message may be too old or not editable as expected.
@@ -127,5 +136,5 @@ async def send_section(target: Message, banner_name: str, caption: str, reply_ma
                 chat_id=chat_id, photo=photo, caption=caption, reply_markup=reply_markup))
         else:
             sent = await bot.send_message(chat_id=chat_id, text=caption, reply_markup=reply_markup)
-        _ACTIVE_SCREENS[chat_id] = sent.message_id
+        _track(chat_id, sent.message_id)
         return sent

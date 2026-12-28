@@ -8,7 +8,8 @@ from sqlalchemy import select, update
 
 from bot.handlers.admin.dashboard import _is_admin_callback
 from database.models.purchase_notice import PurchaseNotice
-from services.review_publisher import (CHANNEL, STALE_AFTER, publish_purchase_notice,
+from config.settings import FORUM_CHAT, REVIEWS_THREAD_ID, REVIEWS_URL
+from services.review_publisher import (STALE_AFTER, publish_purchase_notice,
                                       render_notice, retryable)
 from utils.timeutil import utcnow
 
@@ -17,15 +18,22 @@ PAGE_SIZE = 7
 
 
 async def _rights(callback):
+    """Check forum and bot membership without sending a test post."""
     try:
-        member = await callback.bot.get_chat_member(chat_id=CHANNEL, user_id=callback.bot.id)
-        can_post = member.status == "creator" or (
-            member.status == "administrator" and getattr(member, "can_post_messages", False))
+        chat = await callback.bot.get_chat(chat_id=FORUM_CHAT)
+        if chat.type != "supergroup" or not chat.is_forum:
+            return await callback.answer(f"В {FORUM_CHAT} не включены темы.", show_alert=True)
+        member = await callback.bot.get_chat_member(chat_id=FORUM_CHAT, user_id=callback.bot.id)
     except Exception:
-        return await callback.answer("Не удалось проверить доступ. Убедись, что бот добавлен "
-                                     f"в {CHANNEL} администратором.", show_alert=True)
-    message = ("✅ Бот может публиковать сообщения." if can_post else
-               "Дай боту права администратора с разрешением «Публикация сообщений».")
+        return await callback.answer(f"Проверь, что бот добавлен в {FORUM_CHAT} администратором.",
+                                     show_alert=True)
+    if member.status not in {"creator", "administrator"}:
+        message = f"Назначь бота администратором {FORUM_CHAT} для проверки участия в чате."
+    elif member.status != "creator" and not getattr(member, "can_manage_topics", False):
+        message = "Бот — администратор без права «Управление темами». Если reviews закрыта, проверь доступ к ней."
+    else:
+        message = (f"✅ Бот — администратор, темы включены. Отзывы → №{REVIEWS_THREAD_ID}. "
+                   "Проверка прав без отправки поста. Доступ к закрытой теме не проверялся.")
     await callback.answer(message, show_alert=True)
 
 
@@ -38,7 +46,7 @@ async def _list(callback, session, page, hint=None):
     if not rows and page:
         return await _list(callback, session, 0, hint)
     kb = InlineKeyboardBuilder()
-    text = (f"📢 <b>Публикации покупок</b> · {CHANNEL}\n\n"
+    text = (f"📢 <b>Публикации покупок</b> · {FORUM_CHAT} → ⭐ reviews\n\n"
             "Бот публикует только выполненные заказы. В посте видны товар, количество, "
             "публичный ID и время выдачи по Москве.\n\n")
     text += "Проверь эти публикации." if rows else "Нет публикаций, ожидающих отправки."
@@ -49,7 +57,7 @@ async def _list(callback, session, page, hint=None):
     if len(rows) > PAGE_SIZE:
         kb.button(text="Следующие ➡️", callback_data=f"notices:list:{page+1}")
     kb.button(text="🔎 Проверить права бота", callback_data="notices:rights")
-    kb.button(text="📢 Открыть канал", url=f"https://t.me/{CHANNEL[1:]}")
+    kb.button(text="⭐ Открыть отзывы", url=REVIEWS_URL)
     kb.button(text="⬅️ В админку", callback_data="admin:home")
     kb.adjust(1)
     await callback.answer(hint)
@@ -70,11 +78,11 @@ async def _detail(callback, session, order_id):
         suffix = f"{notice.order_id}:{notice.attempts}"
         if uncertain:
             text += (f"\n\n⚠️ Telegram не подтвердил отправку. Найди ID <code>{escape(notice.public_id)}</code> "
-                     "в канале, чтобы случайно не отправить пост дважды.")
+                     "в теме reviews, чтобы случайно не отправить пост дважды.")
             kb.button(text="✅ Пост уже есть", callback_data=f"notices:seen:{suffix}")
-        kb.button(text="📤 Поста нет · отправить" if uncertain else "📤 Отправить в канал",
+        kb.button(text="📤 Поста нет · отправить" if uncertain else "📤 Отправить в отзывы",
                   callback_data=f"notices:send:{suffix}")
-    kb.button(text="📢 Открыть канал", url=f"https://t.me/{CHANNEL[1:]}")
+    kb.button(text="⭐ Открыть отзывы", url=REVIEWS_URL)
     kb.button(text="⬅️ К публикациям", callback_data="notices:list:0")
     kb.adjust(1)
     await callback.answer()

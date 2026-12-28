@@ -28,11 +28,6 @@ async def set_usd_rub_rate(session, rate: Decimal) -> None:
     await session.commit()
 
 
-def rub_to_usd(amount_rub: Decimal | float | int, rate: Decimal) -> Decimal:
-    amount = Decimal(str(amount_rub)) / rate
-    return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)
-
-
 def usd_to_rub(amount_usd: Decimal | float | int, rate: Decimal) -> Decimal:
     amount = Decimal(str(amount_usd)) * rate
     return amount.quantize(Decimal("0.01"), rounding=ROUND_HALF_UP)

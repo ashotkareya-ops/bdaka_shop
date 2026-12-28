@@ -8,7 +8,7 @@ from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, Tele
                                 TelegramRetryAfter)
 from sqlalchemy import and_, or_, select, update
 
-from config.settings import settings
+from config.settings import FORUM_CHAT, REVIEWS_THREAD_ID, REVIEWS_URL, settings
 from database.engine import SessionLocal
 from database.models.category import Category
 from database.models.order import Order
@@ -17,8 +17,8 @@ from database.models.purchase_notice import PurchaseNotice
 from utils.timeutil import utcnow
 
 log = logging.getLogger(__name__)
-# This is the explicitly designated sales channel. Changing a profile link must not redirect posts.
-CHANNEL = "@bdaka_reviews"
+# Kept for older imports. All public posts explicitly target the reviews topic.
+CHANNEL = FORUM_CHAT
 MSK = timezone(timedelta(hours=3), "MSK")
 STALE_AFTER = timedelta(minutes=5)
 _DURATION = re.compile(r"^[^\w]*\d+\s*(?:мес(?:яц(?:а|ев)?)?|дн(?:я|ей)?|год[а]?|лет|mo(?:nths?)?|days?|years?)\.?\s*$", re.I)
@@ -95,11 +95,22 @@ async def _warn_admins(bot, order_id, problem):
     for admin in settings.admins:
         try:
             await bot.send_message(
-                admin, f"⚠️ Публикация заказа #{order_id} в {CHANNEL}\n{problem}\n"
+                admin, f"⚠️ Публикация заказа #{order_id} в теме reviews\n{REVIEWS_URL}\n{problem}\n"
                 "Заказ уже выполнен. Открой /admin → Публикации покупок."
             )
         except Exception:
             log.warning("Could not send purchase log warning to an administrator")
+
+
+def _rejection_message(exc):
+    if isinstance(exc, TelegramRetryAfter):
+        return f"Повтори через {exc.retry_after} сек."
+    reason = str(exc).casefold().replace("_", " ")
+    if "topic closed" in reason or "topic is closed" in reason or "thread is closed" in reason:
+        return "Тема reviews закрыта для бота. Проверь права бота или возобнови тему и повтори отправку."
+    if "thread not found" in reason or "topic deleted" in reason or "topic not found" in reason:
+        return f"Telegram не нашёл тему reviews №{REVIEWS_THREAD_ID}. Проверь ссылку и номер темы."
+    return f"Telegram отклонил публикацию. Проверь права администратора у бота в {FORUM_CHAT} и доступ к теме reviews."
 
 
 async def publish_purchase_notice(bot, order_id: int, *, retry_attempt=None) -> bool:
@@ -109,26 +120,27 @@ async def publish_purchase_notice(bot, order_id: int, *, retry_attempt=None) -> 
         if item is None:
             return False
         try:
-            result = await bot.send_message(chat_id=CHANNEL, text=render_notice(item),
-                                            parse_mode="HTML", disable_web_page_preview=True)
+            # No fallback to General, even on a closed or deleted topic.
+            result = await bot.send_message(
+                chat_id=FORUM_CHAT, message_thread_id=REVIEWS_THREAD_ID, text=render_notice(item),
+                parse_mode="HTML", disable_web_page_preview=True,
+            )
         except (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound, TelegramRetryAfter) as exc:
             await _record(item, "FAILED")
-            log.warning("Channel rejected order %s (%s)", order_id, type(exc).__name__)
-            problem = (f"Повтори через {exc.retry_after} сек." if isinstance(exc, TelegramRetryAfter)
-                       else "Telegram отклонил публикацию. Проверь права бота в канале.")
-            await _warn_admins(bot, order_id, problem)
+            log.warning("Reviews topic rejected order %s (%s)", order_id, type(exc).__name__)
+            await _warn_admins(bot, order_id, _rejection_message(exc))
             return False
         except Exception as exc:
             await _record(item, "UNKNOWN")
             log.warning("Uncertain Telegram delivery for order %s (%s)", order_id, type(exc).__name__)
-            await _warn_admins(bot, order_id, f"Нет подтверждения от Telegram. Сначала проверь ID {item.public_id} в канале.")
+            await _warn_admins(bot, order_id, f"Нет подтверждения от Telegram. Сначала проверь ID {item.public_id} в теме reviews.")
             return False
         await _record(item, "SENT", getattr(result, "message_id", None))
         log.info("Purchase notice published for order %s", order_id)
         return True
     except Exception:
         log.exception("Could not persist publication status for order %s", order_id)
-        await _warn_admins(bot, order_id, "Не удалось проверить статус. Сверь публикацию в канале.")
+        await _warn_admins(bot, order_id, "Не удалось проверить статус. Сверь публикацию в теме reviews.")
         return False
 
 

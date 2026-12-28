@@ -63,7 +63,7 @@ async def resend_delivery(message: Message, session):
         ok = await send_order_delivery(message.bot, order_id)
     except Exception as exc:
         log.exception("Resend failed for order %s", order_id)
-        await message.answer(f"Не удалось отправить: {escape(str(exc)[:300])}")
+        await message.answer(f"Не удалось отправить: {type(exc).__name__}")
         return
     await message.answer("✅ Данные заказа отправлены покупателю." if ok
                          else "Не удалось отправить: у заказа нет данных или покупатель заблокировал бота.")
@@ -102,7 +102,7 @@ async def check_payment_admin(message: Message, session):
             remote = "проверка недоступна для этого способа"
     except Exception as exc:
         log.exception("Admin payment check failed for order %s", order_id)
-        await message.answer(f"Ошибка проверки: {escape(str(exc)[:400])}")
+        await message.answer(f"Ошибка проверки: {type(exc).__name__}")
         return
     fresh = await session.get(Order, order_id, populate_existing=True)
     await message.answer(

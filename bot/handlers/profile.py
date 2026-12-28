@@ -394,5 +394,6 @@ async def partner_api_issue_token(callback: CallbackQuery, session):
         f"<b>Secret Key</b> (секрет подписи):\n<code>{token.splitlines()[1]}</code>\n\n"
         "<b>Сохраните оба ключа сейчас.</b> Secret Key повторно показать нельзя. "
         "При перевыпуске предыдущая пара перестаёт работать.\n\n"
-        "Public Key передаётся в <code>X-API-Key</code>, Secret Key используется только для HMAC-SHA256 подписи. Никому не отправляйте Secret Key."
+        "Public Key передаётся в <code>X-API-Key</code>, Secret Key используется только для HMAC-SHA256 подписи. Никому не отправляйте Secret Key.",
+        protect_content=True,
     )

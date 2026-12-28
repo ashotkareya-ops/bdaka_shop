@@ -41,9 +41,8 @@ class CryptoBotClient:
             data = resp.json()
         except ValueError:
             raise CryptoBotError(f"Crypto Pay HTTP {resp.status_code}: non-JSON response")
-        if resp.is_error or not data.get("ok"):
-            # Error body contains only an error name/code, never the token.
-            raise CryptoBotError(f"Crypto Pay error on {method}: {data.get('error') or resp.status_code}")
+        if not resp.is_success or not isinstance(data, dict) or not data.get("ok") or "result" not in data:
+            raise CryptoBotError(f"Crypto Pay error on {method}: HTTP {resp.status_code}")
         return data["result"]
 
     async def create_invoice(
@@ -95,43 +94,5 @@ class CryptoBotClient:
 
     async def get_invoice(self, invoice_id: int | str) -> dict | None:
         items = await self.get_invoices([invoice_id])
-        return items[0] if items else None
-
-    async def get_rate(self, source: str, target: str) -> float:
-        rates = await self._request("getExchangeRates")
-        for item in rates or []:
-            if (
-                str(item.get("source", "")).upper() == source.upper()
-                and str(item.get("target", "")).upper() == target.upper()
-                and item.get("is_valid", True)
-            ):
-                return float(item["rate"])
-        raise CryptoBotError(f"No exchange rate {source}->{target}")
-
-    async def get_me(self) -> dict:
-        return await self._request("getMe")
-
-    async def transfer(
-        self,
-        user_id: int,
-        amount: float | str,
-        spend_id: str,
-        asset: str = "USDT",
-        comment: str | None = None,
-    ) -> dict:
-        params: dict = {
-            "user_id": int(user_id),
-            "asset": asset,
-            "amount": str(amount),
-            "spend_id": spend_id,
-        }
-        if comment:
-            params["comment"] = comment
-        return await self._request("transfer", params)
-
-
-async def get_usd_rub_rate() -> float:
-    """1 USD (= 1 USDT) in RUB: fixed from .env if set, otherwise live from Crypto Pay."""
-    if settings.crypto_usd_rub_rate > 0:
-        return float(settings.crypto_usd_rub_rate)
-    return await CryptoBotClient().get_rate("USDT", "RUB")
+        return next((row for row in items if isinstance(row, dict)
+                     and str(row.get("invoice_id")) == str(invoice_id)), None)

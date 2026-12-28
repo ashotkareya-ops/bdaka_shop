@@ -566,7 +566,7 @@ async def check_payment(callback: CallbackQuery, session):
         log.exception("Payment status check failed: order_id=%s", order_id)
         from services.payment_service import notify_admins
         await notify_admins(callback.bot, f"⚠️ Проверка оплаты заказа #{order_id} не удалась:\n"
-                                          f"{type(exc).__name__}: {escape(str(exc)[:500])}")
+                                          f"{type(exc).__name__}. Проверь лог приложения.")
         await callback.answer("Не удалось проверить статус. Попробуйте через минуту. "
                               "Если вы уже оплатили, не платите повторно. Администратор уведомлён.",
                               show_alert=True)

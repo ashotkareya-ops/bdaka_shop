@@ -1,7 +1,7 @@
 from urllib.parse import parse_qsl, urlencode, urlsplit, urlunsplit
 
 from sqlalchemy.ext.asyncio import create_async_engine, async_sessionmaker, AsyncSession
-from config.settings import settings
+from config.settings import COMMUNITY_SETTINGS, settings
 from database.base import Base
 
 
@@ -26,7 +26,7 @@ def normalize_database_url(url: str) -> str:
 
 
 _DATABASE_URL = normalize_database_url(settings.database_url)
-_engine_kwargs = {"echo": False, "pool_pre_ping": True}
+_engine_kwargs = {"echo": False, "pool_pre_ping": True, "hide_parameters": True}
 if _DATABASE_URL.startswith("postgresql"):
     # Neon closes idle connections; recycle before that happens.
     _engine_kwargs.update(pool_size=5, max_overflow=5, pool_recycle=1800)
@@ -41,7 +41,16 @@ def _migrate_existing_installation(sync_conn) -> None:
     Every step runs once. The old version re-ran "markup 30 -> 0" on EVERY start, which silently
     erased a 30% markup an admin had chosen on purpose and made products sell at cost.
     """
-    from sqlalchemy import inspect
+    from sqlalchemy import case, inspect, update
+    from database.models.shop_setting import ShopSetting
+
+    # Only existing routing keys are migrated. Never touch support or purchased goods.
+    destination = case(COMMUNITY_SETTINGS, value=ShopSetting.key, else_=ShopSetting.value)
+    sync_conn.execute(
+        update(ShopSetting)
+        .where(ShopSetting.key.in_(tuple(COMMUNITY_SETTINGS)), ShopSetting.value != destination)
+        .values(value=destination)
+    )
 
     inspector = inspect(sync_conn)
     order_columns = {column["name"] for column in inspector.get_columns("orders")}

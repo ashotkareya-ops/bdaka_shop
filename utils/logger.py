@@ -27,6 +27,7 @@ class RedactingFormatter(logging.Formatter):
 def _configured_secrets() -> list[str]:
     from config.settings import settings
     return [settings.bot_token, settings.platega_secret, settings.crypto_pay_token,
+            settings.database_url, settings.platega_merchant_id,
             settings.sandromania_api_key, settings.sandromania_api_secret,
             settings.api_secret_encryption_key]
 

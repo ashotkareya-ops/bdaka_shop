@@ -32,14 +32,6 @@ def invoice_keyboard(payment_url: str, order_id: int):
     return kb.as_markup()
 
 
-def insufficient_balance_keyboard():
-    kb = InlineKeyboardBuilder()
-    kb.button(text="⬅️ В каталог", callback_data="back:catalog")
-    kb.button(text="🏠 Вернуться в главное меню", callback_data="menu:home")
-    kb.adjust(1)
-    return kb.as_markup()
-
-
 def topup_method_keyboard():
     kb = InlineKeyboardBuilder()
     kb.button(text="⭐ Telegram Stars", callback_data="balance:method:stars")

@@ -13,7 +13,14 @@ class TTLSet:
         self._items: dict[int, float] = {}
 
     def add(self, key: int) -> None:
-        self._items[key] = time.monotonic() + self.ttl
+        now = time.monotonic()
+        self.discard(key)
+        while self._items:
+            oldest = next(iter(self._items))
+            if self._items[oldest] > now:
+                break
+            self.discard(oldest)
+        self._items[key] = now + self.ttl
 
     def discard(self, key: int) -> None:
         self._items.pop(key, None)

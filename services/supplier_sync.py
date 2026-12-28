@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import asyncio
 import logging
+import math
 import time
 from typing import Any
 
@@ -16,6 +18,7 @@ from utils.timeutil import utcnow
 log = logging.getLogger(__name__)
 
 _CATALOG_CACHE: tuple[float, Any] | None = None
+_BROWSE_LOCK = asyncio.Lock()
 
 
 def _markup(product: Product) -> float:
@@ -23,15 +26,23 @@ def _markup(product: Product) -> float:
     return 0.0 if product.markup_percent is None else float(product.markup_percent)
 
 
-async def _get_catalog(max_age: float):
-    """Supplier catalog; max_age>0 allows a recent copy so browsing stays fast."""
+async def _load_catalog():
     global _CATALOG_CACHE
-    now = time.monotonic()
-    if max_age > 0 and _CATALOG_CACHE and now - _CATALOG_CACHE[0] < max_age:
-        return _CATALOG_CACHE[1]
+    started = time.monotonic()
     payload = await SandromaniaClient().get_products()
-    _CATALOG_CACHE = (now, payload)
+    if not _CATALOG_CACHE or started >= _CATALOG_CACHE[0]:
+        _CATALOG_CACHE = (started, payload)
     return payload
+
+
+async def _get_catalog(max_age: float):
+    """Only concurrent preview requests may reuse a snapshot. Checkout always refreshes."""
+    if max_age <= 0:
+        return await _load_catalog()
+    async with _BROWSE_LOCK:
+        if _CATALOG_CACHE and time.monotonic() - _CATALOG_CACHE[0] < max_age:
+            return _CATALOG_CACHE[1]
+        return await _load_catalog()
 
 
 class CatalogFormatError(RuntimeError):
@@ -51,7 +62,7 @@ def _as_number(value, *, integer=False):
         return None
     try:
         result = float(str(value).replace(",", ".").replace(" ", ""))
-        if result < 0:
+        if not math.isfinite(result) or result < 0:
             return None
         return int(result) if integer else result
     except (TypeError, ValueError):
@@ -135,7 +146,7 @@ def _normalize(row: dict) -> dict | None:
 
 
 async def sync_sandromania_catalog(session: AsyncSession) -> dict:
-    payload = await SandromaniaClient().get_products()
+    payload = await _get_catalog(0)
     rows = _unwrap_catalog(payload)
     if not rows:
         return {"received": 0, "created": 0, "updated": 0, "skipped": 0, "unavailable": 0}
@@ -238,8 +249,10 @@ async def refresh_supplier_product_stock(session: AsyncSession, product: Product
                 product.price = round(item["supplier_cost"] * (1 + _markup(product) / 100), 2)
             product.supplier_stock = item["supplier_stock"]
             product.supplier_available = item["supplier_available"]
-            product.supplier_synced_at = utcnow()
-            await session.commit()
+            # A cached preview with unchanged values should not write to PostgreSQL.
+            if max_age <= 0 or session.is_modified(product, include_collections=False):
+                product.supplier_synced_at = utcnow()
+                await session.commit()
             return item
     # A mapped product missing from the current provider feed is treated as unavailable.
     product.supplier_available = False
