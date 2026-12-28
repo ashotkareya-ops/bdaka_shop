@@ -271,7 +271,8 @@ async def menu(db,state,bot,uid,data):
         if ctx["op"]=="recall":
             m=await recall.start(db,uid,ctx["mid"],ctx["ver"])
             worker.wake()
-            return await card(db,m,"🧹 Отзыв запущен. Пришлю отчёт после проверки.",viewer=uid)
+            return (f"🧹 Отзыв рассылки #{m.id} запущен. Пришлю отчёт после проверки.",
+                    kb(("🔄 Обновить",f"bc:card:{m.id}"),HOME))
         if not mail.owner(uid):
             raise PermissionError()
         if ctx["op"]=="ask":
@@ -282,6 +283,11 @@ async def menu(db,state,bot,uid,data):
         return await listing(db,uid) if m.state=="deleted" else await card(db,m,"✅ Готово.",viewer=uid)
     mid=int(bits[2])
     if cmd=="card":
+        if not 0 < mid < 2**31:
+            raise ValueError("Неверный номер.")
+        if await db.get(Mail,mid,populate_existing=True) is None:
+            text,markup=await listing(db,uid)
+            return f"Рассылки #{mid} уже нет в базе.\n\n"+text,markup
         try:
             m=await mail.get(db,uid,mid)
         except PermissionError:
@@ -322,6 +328,7 @@ async def menu(db,state,bot,uid,data):
                     "Остановить отправку и удалить эту рассылку у всех получателей?")
             text=(heading(m)+"\n\n"+await mail.progress(db,m)+f"\n\n<b>{prompt}</b>\n"
                   "Удаление необратимо. Доступны только сообщения младше 48 часов с сохранённым номером. "
+                  "После полного отзыва карточка и записи отправки удалятся из базы. "
                   "Покупки, баланс и подписки сохранятся.")
         elif cmd=="delete":
             yes="🗑 Удалить"

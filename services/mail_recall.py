@@ -9,7 +9,7 @@ import logging
 
 from aiogram.exceptions import (TelegramBadRequest, TelegramForbiddenError, TelegramNotFound,
                                 TelegramRetryAfter, TelegramAPIError)
-from sqlalchemy import select, update, func
+from sqlalchemy import select, update, delete, func
 from database.models.mailing import MailRecall
 from services import mailing as mail
 from services.mailing import Mail, Delivery
@@ -122,6 +122,23 @@ async def claim(db, m, now):
     job.finished_at = now
     note = f"🧹 <b>Отзыв рассылки #{m.id} завершён</b>\n\n" + await mail.progress(db,m)
     targets = tuple(dict.fromkeys((job.requested_by, m.author)))
+    # The worker holds this campaign's row lock. Only purge the campaign
+    # currently being recalled, with a complete set of conclusive outcomes.
+    # Preserve uncertain sends for late receipts and errors for manual retries.
+    clear_states = ("removed", "absent", "waiting", "skip", "blocked", "failed")
+    total, clear = (await db.execute(select(
+        func.count(), func.count().filter(Delivery.state.in_(clear_states))
+    ).select_from(Delivery).where(Delivery.mail_id == m.id))).one()
+    if total == clear == m.total and m.bot_id == mail.bot_id():
+        # Explicit child cleanup works even with SQLite foreign keys disabled.
+        # All three deletions commit or roll back together, before notification.
+        await db.execute(delete(Delivery).where(Delivery.mail_id == m.id))
+        await db.delete(job)
+        await db.flush()
+        await db.delete(m)
+        note += "\n\nРассылка и её служебные записи удалены из базы."
+    else:
+        note += "\n\nКарточка сохранена для проверки. Удаление подтверждено не для всех."
     await db.commit()
     return ("recalled", targets, note)
 

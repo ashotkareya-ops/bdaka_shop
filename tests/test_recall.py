@@ -119,7 +119,12 @@ async def test_delegated_recall_is_confirmed_and_reported():
         assert set(c.args[0] for c in b.send_message.await_args_list if c.args and 'Отзыв' in c.args[1])=={1,9}
         async with SessionLocal() as db:
             report=await ui.menu(db,st,b,9,"bc:card:1")
-            assert "Удалено — 3" in report[0] and "Принято Telegram — 3" in report[0]
+            assert "уже нет в базе" in report[0] and "bc:card:1" not in buttons(report[1])
+            assert any("Удалено — 3" in c.args[1] and "Принято Telegram — 3" in c.args[1]
+                       for c in b.send_message.await_args_list if c.args)
+            assert await db.get(Mail,1) is None and await db.get(MailRecall,1) is None
+            assert not (await db.scalars(select(Delivery).where(Delivery.mail_id==1))).all()
+            assert (await db.get(Mail,2)).state=="draft"
             assert not any(c.startswith("bc:recall:") for c in buttons(report[1]))
     finally:
         settings.set_shop_admins(frozenset())
@@ -171,15 +176,16 @@ async def test_stop_prevents_new_delivery_and_recall_pending(prior):
     await init_db()
     await run_until_idle(b)
     async with SessionLocal() as db:
-        assert (await db.get(Mail,1)).state=="recalled"
-        assert (await db.get(Delivery,(1,101))).state=="waiting"
+        assert await db.get(Mail,1) is None
+        assert await db.get(Delivery,(1,101)) is None
+        assert await db.get(MailRecall,1) is None
         if prior=="scheduled":
             assert not b.delete_message.called
         else:
             b.delete_message.assert_awaited_once_with(chat_id=100,message_id=784)
         assert not any(c.kwargs.get('chat_id') for c in b.send_message.await_args_list)
-        with pytest.raises(ValueError):
-            await s.control(db,1,1,(await db.get(Mail,1)).version,"resume")
+        with pytest.raises(PermissionError):
+            await s.control(db,1,1,3,"resume")
 
 
 async def test_independent_expiration_missing_ids_and_retry():
@@ -238,7 +244,8 @@ async def test_retry_after_lease_recovery_and_stale_result():
     await run_until_idle(b)
     assert b.delete_message.await_count==3
     async with SessionLocal() as db:
-        assert (await db.get(Delivery,(1,100))).state=="removed"
+        assert await db.get(Delivery,(1,100)) is None
+        assert await db.get(Mail,1) is None
 
 
 async def test_late_confirmed_receipt_and_isolation():
@@ -262,6 +269,7 @@ async def test_late_confirmed_receipt_and_isolation():
     b.delete_message.assert_awaited_once_with(chat_id=100,message_id=888)
     async with SessionLocal() as db:
         assert (await db.get(Delivery,(2,100))).state=="sent"
+        assert await db.get(Mail,1) is None
 
 
 async def test_old_announcement_button_cannot_change_preferences():
@@ -294,3 +302,66 @@ async def test_bounded_retries_after_telegram_outage():
     async with SessionLocal() as db:
         assert (await db.get(Delivery,(1,100))).state=="del_failed"
         assert (await db.get(Mail,1)).state=="recalled"
+
+
+async def test_failed_delete_survives_until_success_and_preserves_settings():
+    b=bot()
+    b.delete_message.side_effect=[TelegramForbiddenError(
+        method=DeleteMessage(chat_id=100,message_id=98),message="blocked"),True]
+    async with SessionLocal() as db:
+        await approved(db,n=1)
+    await run_until_idle(b)
+    async with SessionLocal() as db:
+        await s.set_preference(db,100,"news",False)
+        await rec.start(db,1,1,3)
+    await run_until_idle(b)
+    async with SessionLocal() as db:
+        m=await db.get(Mail,1)
+        assert m.state=="recalled" and (await db.get(Delivery,(1,100))).state=="del_failed"
+        await rec.start(db,1,1,m.version)
+    await run_until_idle(b)
+    async with SessionLocal() as db:
+        assert await db.get(Mail,1) is None and await db.get(MailRecall,1) is None
+        assert await db.get(Delivery,(1,100)) is None
+        assert (await db.get(Pref,(s.bot_id(),100))).news is False
+
+
+@pytest.mark.parametrize("flag",["absent","unknown","missing","future"])
+async def test_only_conclusive_recall_can_purge(flag):
+    b=bot()
+    async with SessionLocal() as db:
+        m=await approved(db,n=1)
+        d=await db.get(Delivery,(1,100))
+        if flag=="missing":
+            await db.delete(d)
+        else:
+            d.state=flag
+        await db.commit()
+        await rec.start(db,1,1,m.version)
+    await run_until_idle(b)
+    async with SessionLocal() as db:
+        assert ((await db.get(Mail,1)) is None)==(flag=="absent")
+        assert ((await db.get(MailRecall,1)) is None)==(flag=="absent")
+
+
+async def test_cleanup_transaction_rolls_back_as_one():
+    b=bot()
+    async with SessionLocal() as db:
+        await approved(db,n=1)
+    await run_until_idle(b)
+    async with SessionLocal() as db:
+        await rec.start(db,1,1,3)
+    await w.tick(b)
+    async with SessionLocal() as db:
+        with patch.object(db,"commit",side_effect=RuntimeError("test rollback")):
+            with pytest.raises(RuntimeError):
+                await w.claim(db)
+        await db.rollback()
+    async with SessionLocal() as db:
+        assert (await db.get(Mail,1)).state=="recalling"
+        assert await db.get(MailRecall,1)
+        assert (await db.get(Delivery,(1,100))).state=="removed"
+    await run_until_idle(b)
+    assert b.delete_message.await_count==1
+    async with SessionLocal() as db:
+        assert await db.get(Mail,1) is None
