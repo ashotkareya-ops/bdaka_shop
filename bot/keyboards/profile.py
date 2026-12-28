@@ -7,6 +7,7 @@ async def profile_keyboard(session):
     kb.button(text="💳 Пополнить баланс", callback_data="balance:topup")
     kb.button(text="📦 Мои покупки", callback_data="profile:purchases")
     kb.button(text="💸 История операций", callback_data="profile:transactions")
+    kb.button(text="🔔 Настройки рассылок", callback_data="mailpref:menu")
     kb.button(text="🤝 Партнёрам / API", callback_data="partner:api")
     kb.button(text="🔐 Политика конфиденциальности", callback_data="profile:privacy")
     kb.button(text="📄 Пользовательское соглашение", callback_data="profile:agreement")

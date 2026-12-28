@@ -11,10 +11,12 @@ class SubscriptionMiddleware(BaseMiddleware):
         if not user or user.id in settings.admins:
             return await handler(event, data)
 
-        if isinstance(event, CallbackQuery) and (event.data or "").startswith("subscription:"):
+        if isinstance(event, CallbackQuery) and (event.data or "").startswith(("subscription:", "mailpref:")):
             return await handler(event, data)
         if isinstance(event, Message):
             # A paid Telegram Stars order must be fulfilled even if the buyer has just left the channel.
+            if (event.text or "").partition(" ")[0].partition("@")[0] in ("/unsubscribe","/subscribe","/notifications"):
+                return await handler(event, data)
             if event.successful_payment is not None:
                 return await handler(event, data)
             if (event.text or "").startswith(("/start", "/paysupport")) or (event.text or "").strip() == "/myid":

@@ -15,3 +15,5 @@ from database.models.purchase_notice import PurchaseNotice
 from database.models.delivery_issue import DeliveryIssue
 from database.models.shop_admin import ShopAdmin
 from database.models.topup_promotion import TopupPromotion, TopupOffer, PromotionChange
+
+from database.models.mailing import Mailing, MailPreference, MailRecipient

@@ -1,3 +1,4 @@
+from bot.handlers.admin.mailing import router as mailing_router
 from bot.handlers.admin.promotions import router as promotions_router
 from bot.handlers.start import router as start_router
 from bot.handlers.catalog import router as catalog_router
@@ -23,6 +24,7 @@ from bot.handlers.admin.publications import router as publications_router
 
 def setup_routers(dp):
     for router in (
+        mailing_router,
         promotions_router, start_router, team_router, catalog_router, products_router, activation_router, product_admin_router, queue_router,
         positions_router, publications_router, delivery_router, orders_router,
         profile_router, balance_router, purchases_router, transactions_router,
